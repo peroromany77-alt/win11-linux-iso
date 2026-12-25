@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Run as administrator. Always asks for permission through polkit (pkexec).
+
+  win11-runas PROGRAM|SCRIPT|SHORTCUT [args...]
+  win11-runas --terminal cmd|powershell
+"""
+import configparser
+import os
+import shlex
+import shutil
+import sys
+
+TERMINALS = {"cmd": ("Administrator: Command Prompt", "/usr/libexec/win11-cmd"),
+             "powershell": ("Administrator: Windows PowerShell", "/usr/bin/pwsh")}
+
+
+def exec_line(path):
+    cp = configparser.ConfigParser(interpolation=None, strict=False)
+    cp.optionxform = str
+    cp.read(path, encoding="utf-8")
+    line = cp["Desktop Entry"]["Exec"]
+    return [a.replace("%%", "%") for a in shlex.split(line) if not (len(a) == 2 and a[0] == "%" and a[1] != "%")]
+
+
+def gui_env():
+    env = ["env"]
+    for name in ("DISPLAY", "XAUTHORITY", "XDG_CURRENT_DESKTOP", "QT_QPA_PLATFORMTHEME", "LANG"):
+        value = os.environ.get(name)
+        if name == "XAUTHORITY" and not value:
+            value = os.path.expanduser("~/.Xauthority")
+        if value:
+            env.append("%s=%s" % (name, value))
+    return env
+
+
+def command(args):
+    if args[0] == "--terminal":
+        title, shell = TERMINALS[args[1]]
+        profile = ["--profile", "Win11PS"] if args[1] == "powershell" else []
+        return ["konsole"] + profile + ["--workdir", os.getcwd(), "-p", "tabtitle=" + title, "-e",
+                "pkexec", "env", "TERM=xterm-256color", "POWERSHELL_TELEMETRY_OPTOUT=1",
+                "POWERSHELL_UPDATECHECK=Off", shell]
+    target = args[0]
+    path = target if os.path.exists(target) else shutil.which(target)
+    if not path:
+        raise SystemExit("win11-runas: not found: %s" % target)
+    path = os.path.abspath(path)
+    if path.endswith(".desktop"):
+        parts = exec_line(path)
+        prog = shutil.which(parts[0]) or parts[0]
+        return ["pkexec"] + gui_env() + [prog] + parts[1:]
+    low = path.lower()
+    if low.endswith((".sh", ".run")):
+        return ["konsole", "--hold", "-e", "pkexec", "bash", path] + args[1:]
+    if low.endswith(".py") and not os.access(path, os.X_OK):
+        return ["konsole", "--hold", "-e", "pkexec", "python3", path] + args[1:]
+    if low.endswith((".exe", ".msi", ".bat")):
+        # Windows programs are already "administrator" inside Wine; never run Wine as root.
+        return ["/usr/libexec/win11-run-exe", path]
+    return ["pkexec"] + gui_env() + [path] + args[1:]
+
+
+def main():
+    if len(sys.argv) < 2 or (sys.argv[1] == "--terminal" and sys.argv[2:3] not in (["cmd"], ["powershell"])):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    cmd = command(sys.argv[1:])
+    os.execvp(cmd[0], cmd)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

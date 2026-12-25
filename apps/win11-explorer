@@ -1,0 +1,978 @@
+#!/usr/bin/env python3
+"""File Explorer for Win11 Linux."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from urllib.parse import quote, unquote, urlparse
+
+sys.path.insert(0, "/usr/share/win11")
+sys.path.insert(1, os.path.dirname(os.path.realpath(__file__)))
+import win11ui  # noqa: E402
+from PyQt5 import QtCore, QtGui, QtWidgets  # noqa: E402
+
+Qt = QtCore.Qt
+HOME = os.path.expanduser("~")
+THIS_PC = "pc://"
+TRASH = "trash://"
+TRASH_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".local/share")), "Trash")
+clipboard_cut = set()
+
+
+def xdg_dir(key, fallback):
+    try:
+        out = subprocess.run(["xdg-user-dir", key], capture_output=True, text=True, timeout=3).stdout.strip()
+        if out and out != HOME:
+            return out
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return os.path.join(HOME, fallback)
+
+
+def unique_path(folder, name):
+    dest = os.path.join(folder, name)
+    if not os.path.lexists(dest):
+        return dest
+    stem, ext = os.path.splitext(name)
+    if os.path.isdir(dest):
+        stem, ext = name, ""
+    i = 1
+    while True:
+        tag = " - Copy" if i == 1 else " - Copy (%d)" % i
+        dest = os.path.join(folder, stem + tag + ext)
+        if not os.path.lexists(dest):
+            return dest
+        i += 1
+
+
+def inside(child, parent):
+    child, parent = os.path.realpath(child), os.path.realpath(parent)
+    return child == parent or child.startswith(parent + os.sep)
+
+
+class FileJob(QtCore.QThread):
+    """Copy / move / permanent delete in the background."""
+    progress = QtCore.pyqtSignal(str)
+    failed = QtCore.pyqtSignal(str)
+
+    def __init__(self, kind, sources, target=None):
+        super().__init__()
+        self.kind, self.sources, self.target = kind, list(sources), target
+        self.stop = False
+
+    def run(self):
+        errors = []
+        for src in self.sources:
+            if self.stop:
+                break
+            name = os.path.basename(src.rstrip("/"))
+            self.progress.emit(name)
+            try:
+                if self.kind == "delete":
+                    if os.path.isdir(src) and not os.path.islink(src):
+                        shutil.rmtree(src)
+                    else:
+                        os.remove(src)
+                    continue
+                if os.path.isdir(src) and not os.path.islink(src) and inside(self.target, src):
+                    raise OSError("the destination folder is inside the source folder")
+                if self.kind == "move" and os.path.dirname(src.rstrip("/")) == self.target.rstrip("/"):
+                    continue
+                dest = unique_path(self.target, name)
+                if self.kind == "move":
+                    shutil.move(src, dest)
+                elif os.path.islink(src):
+                    os.symlink(os.readlink(src), dest)
+                elif os.path.isdir(src):
+                    shutil.copytree(src, dest, symlinks=True)
+                else:
+                    shutil.copy2(src, dest)
+            except (OSError, shutil.Error) as e:
+                errors.append("%s: %s" % (name, e))
+        if errors:
+            self.failed.emit("\n".join(errors[:8]))
+
+
+class Model(QtWidgets.QFileSystemModel):
+    def data(self, index, role=Qt.DisplayRole):
+        if role == Qt.ForegroundRole and self.filePath(index) in clipboard_cut:
+            return QtGui.QBrush(QtGui.QColor("#777777"))
+        if role == Qt.DisplayRole and index.column() == 3:
+            return self.lastModified(index).toString("dd/MM/yyyy hh:mm AP")
+        if role == Qt.DisplayRole and index.column() == 2:
+            if self.isDir(index):
+                return "File folder"
+            # not fileName(): it calls data() again for this column
+            ext = os.path.splitext(os.path.basename(self.filePath(index)))[1][1:]
+            return (ext.upper() + " File") if ext else "File"
+        return super().data(index, role)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+            return ("Name", "Size", "Type", "Date modified")[section]
+        return super().headerData(section, orientation, role)
+
+
+class Page(QtWidgets.QWidget):
+    """One tab."""
+    changed = QtCore.pyqtSignal()
+
+    def __init__(self, win, start):
+        super().__init__()
+        self.win = win
+        self.path = None
+        self.back, self.fwd = [], []
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.stack = QtWidgets.QStackedWidget()
+        lay.addWidget(self.stack)
+
+        self.model = Model(self)
+        self.model.setReadOnly(False)
+        self.model.setNameFilterDisables(False)
+        self.model.setFilter(self.base_filter())
+
+        self.tree = QtWidgets.QTreeView()
+        self.icons = QtWidgets.QListView()
+        for v in (self.tree, self.icons):
+            v.setModel(self.model)
+            v.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+            v.setContextMenuPolicy(Qt.CustomContextMenu)
+            v.customContextMenuRequested.connect(lambda pos, view=v: self.win.context_menu(view, pos))
+            v.activated.connect(self.activate)
+            v.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+            v.setDragEnabled(True)
+            v.setAcceptDrops(True)
+            v.setDropIndicatorShown(True)
+            v.setDragDropMode(QtWidgets.QAbstractItemView.DragDrop)
+            v.setDefaultDropAction(Qt.MoveAction)
+            self.stack.addWidget(v)
+        self.tree.setRootIsDecorated(False)
+        self.tree.setItemsExpandable(False)
+        self.tree.setSortingEnabled(True)
+        self.tree.sortByColumn(0, Qt.AscendingOrder)
+        self.tree.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.tree.setColumnWidth(0, 330)
+        self.tree.setColumnWidth(1, 90)
+        self.tree.setColumnWidth(2, 120)
+        self.tree.setIconSize(QtCore.QSize(20, 20))
+        self.icons.setViewMode(QtWidgets.QListView.IconMode)
+        self.icons.setIconSize(QtCore.QSize(56, 56))
+        self.icons.setGridSize(QtCore.QSize(110, 100))
+        self.icons.setResizeMode(QtWidgets.QListView.Adjust)
+        self.icons.setWordWrap(True)
+        self.icons.setMovement(QtWidgets.QListView.Static)
+        self.icons.setSelectionRectVisible(True)
+        self.icons.setDragDropMode(QtWidgets.QAbstractItemView.DragDrop)
+        for v in (self.tree, self.icons):
+            v.selectionModel().selectionChanged.connect(lambda *_: self.changed.emit())
+        self.model.directoryLoaded.connect(lambda *_: self.changed.emit())
+
+        self.pc = QtWidgets.QListWidget()
+        self.pc.setViewMode(QtWidgets.QListView.IconMode)
+        self.pc.setResizeMode(QtWidgets.QListView.Adjust)
+        self.pc.setMovement(QtWidgets.QListView.Static)
+        self.pc.setSpacing(8)
+        self.pc.itemActivated.connect(self.open_drive)
+        self.stack.addWidget(self.pc)
+
+        self.bin = QtWidgets.QTreeWidget()
+        self.bin.setHeaderLabels(["Name", "Original location", "Date deleted"])
+        self.bin.setRootIsDecorated(False)
+        self.bin.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        self.bin.setColumnWidth(0, 260)
+        self.bin.setColumnWidth(1, 320)
+        self.bin.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.bin.customContextMenuRequested.connect(lambda pos: self.win.bin_menu(self.bin, pos))
+        self.stack.addWidget(self.bin)
+
+        self.view_mode = self.tree
+        self.go(start, record=False)
+
+    def base_filter(self):
+        return QtCore.QDir.AllEntries | QtCore.QDir.NoDotAndDotDot | QtCore.QDir.AllDirs
+
+    def set_hidden(self, on):
+        f = self.base_filter()
+        if on:
+            f |= QtCore.QDir.Hidden
+        self.model.setFilter(f)
+
+    def title(self):
+        if self.path == THIS_PC:
+            return "This PC"
+        if self.path == TRASH:
+            return "Recycle Bin"
+        if self.path == HOME:
+            return "Home"
+        return os.path.basename(self.path) or "Local Disk"
+
+    def is_folder(self):
+        return self.path not in (THIS_PC, TRASH)
+
+    def go(self, path, record=True):
+        if path not in (THIS_PC, TRASH):
+            path = os.path.abspath(os.path.expanduser(path))
+            if not os.path.isdir(path):
+                self.win.error("Can't find '%s'. Check the spelling and try again." % path)
+                return False
+            if not os.access(path, os.R_OK | os.X_OK):
+                self.win.error("You don't have permission to open '%s'." % path)
+                return False
+        if record and self.path is not None and path != self.path:
+            self.back.append(self.path)
+            self.fwd.clear()
+        self.path = path
+        self.refresh()
+        return True
+
+    def refresh(self):
+        if self.path == THIS_PC:
+            self.fill_pc()
+            self.stack.setCurrentWidget(self.pc)
+        elif self.path == TRASH:
+            self.fill_bin()
+            self.stack.setCurrentWidget(self.bin)
+        else:
+            self.model.setRootPath(self.path)
+            idx = self.model.index(self.path)
+            self.tree.setRootIndex(idx)
+            self.icons.setRootIndex(idx)
+            self.tree.clearSelection()
+            self.stack.setCurrentWidget(self.view_mode)
+        self.changed.emit()
+
+    def set_view(self, icons):
+        self.view_mode = self.icons if icons else self.tree
+        if self.is_folder():
+            self.stack.setCurrentWidget(self.view_mode)
+
+    def search(self, text):
+        self.model.setNameFilters(["*%s*" % text] if text else [])
+        if self.is_folder():
+            idx = self.model.index(self.path)
+            self.tree.setRootIndex(idx)
+            self.icons.setRootIndex(idx)
+
+    def selected(self):
+        if not self.is_folder():
+            return []
+        sm = self.view_mode.selectionModel()
+        rows = {i.sibling(i.row(), 0) for i in sm.selectedIndexes() if i.parent() == self.view_mode.rootIndex()}
+        return sorted(self.model.filePath(i) for i in rows)
+
+    def activate(self, index):
+        self.win.open_path(self.model.filePath(index), self)
+
+    # ---- This PC ------------------------------------------------------------
+    def fill_pc(self):
+        self.pc.clear()
+        try:
+            out = subprocess.run(
+                ["lsblk", "-J", "-b", "-o", "NAME,PATH,TYPE,FSTYPE,LABEL,SIZE,MOUNTPOINT,RM"],
+                capture_output=True, text=True, timeout=8).stdout
+            devs = json.loads(out)["blockdevices"]
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            devs = []
+
+        def walk(items):
+            for d in items:
+                yield d
+                yield from walk(d.get("children") or [])
+
+        seen = False
+        for d in walk(devs):
+            fs, mnt = d.get("fstype"), d.get("mountpoint")
+            if d.get("type") not in ("part", "disk", "rom", "crypt", "lvm"):
+                continue
+            if not fs or fs in ("swap", "squashfs", "crypto_LUKS", "LVM2_member"):
+                continue
+            if mnt and (mnt.startswith("/boot") or mnt.startswith("/snap") or mnt == "/cdrom"):
+                continue
+            if mnt == "/":
+                seen = True
+                self.add_drive("Local Disk (C:)", "/", d["path"], "drive-harddisk")
+            else:
+                label = d.get("label") or ("DVD Drive" if d.get("type") == "rom" else
+                                           "USB Drive" if d.get("rm") else "Local Disk")
+                self.add_drive(label, mnt, d["path"],
+                               "media-optical" if d.get("type") == "rom" else
+                               "drive-removable-media-usb" if d.get("rm") else "drive-harddisk",
+                               int(d.get("size") or 0))
+        if not seen:
+            self.add_drive("Local Disk (C:)", "/", "", "drive-harddisk")
+
+    def add_drive(self, label, mnt, dev, icon, size=0):
+        if mnt:
+            try:
+                u = shutil.disk_usage(mnt)
+                text = "%s\n%s free of %s" % (label, win11ui.human(u.free), win11ui.human(u.total))
+                pct = int(round(u.used * 100 / u.total)) if u.total else 0
+            except OSError:
+                text, pct = label, 0
+        else:
+            text, pct = "%s\n%s - not mounted" % (label, win11ui.human(size)), None
+        item = QtWidgets.QListWidgetItem()
+        item.setData(Qt.UserRole, (mnt, dev))
+        item.setSizeHint(QtCore.QSize(270, 72))
+        box = QtWidgets.QWidget()
+        box.setStyleSheet("background: transparent")
+        h = QtWidgets.QHBoxLayout(box)
+        pic = QtWidgets.QLabel()
+        pic.setPixmap(win11ui.icon(icon, "drive-harddisk").pixmap(44, 44))
+        h.addWidget(pic)
+        v = QtWidgets.QVBoxLayout()
+        v.addWidget(QtWidgets.QLabel(text))
+        if pct is not None:
+            bar = QtWidgets.QProgressBar()
+            bar.setTextVisible(False)
+            bar.setValue(pct)
+            v.addWidget(bar)
+        h.addLayout(v, 1)
+        self.pc.addItem(item)
+        self.pc.setItemWidget(item, box)
+
+    def open_drive(self, item):
+        mnt, dev = item.data(Qt.UserRole)
+        if not mnt:
+            r = subprocess.run(["udisksctl", "mount", "-b", dev], capture_output=True, text=True, timeout=60)
+            if r.returncode != 0:
+                self.win.error("Couldn't open this drive.\n" + r.stderr.strip()[-300:])
+                return
+            r = subprocess.run(["lsblk", "-no", "MOUNTPOINT", dev], capture_output=True, text=True)
+            mnt = r.stdout.strip().splitlines()[0] if r.stdout.strip() else ""
+        if mnt:
+            self.go(mnt)
+
+    # ---- Recycle Bin --------------------------------------------------------
+    def fill_bin(self):
+        self.bin.clear()
+        files = os.path.join(TRASH_DIR, "files")
+        for name in sorted(os.listdir(files)) if os.path.isdir(files) else []:
+            orig, when = "", ""
+            try:
+                with open(os.path.join(TRASH_DIR, "info", name + ".trashinfo"), encoding="utf-8") as f:
+                    for line in f:
+                        if line.startswith("Path="):
+                            orig = unquote(line[5:].strip())
+                        elif line.startswith("DeletionDate="):
+                            when = line[13:].strip().replace("T", " ")
+            except OSError:
+                pass
+            it = QtWidgets.QTreeWidgetItem([os.path.basename(orig) or name, os.path.dirname(orig), when])
+            full = os.path.join(files, name)
+            it.setIcon(0, win11ui.icon("folder" if os.path.isdir(full) else "text-x-generic"))
+            it.setData(0, Qt.UserRole, (name, orig))
+            self.bin.addTopLevelItem(it)
+
+
+class Window(QtWidgets.QMainWindow):
+    def __init__(self, paths):
+        super().__init__()
+        self.setWindowTitle("File Explorer")
+        self.setWindowIcon(win11ui.icon("system-file-manager", "folder"))
+        self.resize(1020, 640)
+        self.jobs = []
+        self.show_hidden = False
+        self.icon_view = False
+
+        central = QtWidgets.QWidget()
+        self.setCentralWidget(central)
+        root = QtWidgets.QVBoxLayout(central)
+        root.setContentsMargins(6, 4, 6, 4)
+        root.setSpacing(4)
+
+        self.tabs = QtWidgets.QTabWidget()
+        self.tabs.setTabsClosable(True)
+        self.tabs.setMovable(True)
+        self.tabs.setDocumentMode(True)
+        self.tabs.tabCloseRequested.connect(self.close_tab)
+        self.tabs.currentChanged.connect(lambda _: self.sync())
+        plus = QtWidgets.QToolButton(text="+")
+        plus.setToolTip("New tab (Ctrl+T)")
+        plus.clicked.connect(lambda: self.new_tab(HOME))
+        self.tabs.setCornerWidget(plus)
+
+        nav = QtWidgets.QHBoxLayout()
+        self.b_back = self.tool("go-previous", "Back (Alt+Left)", self.go_back, text="←")
+        self.b_fwd = self.tool("go-next", "Forward (Alt+Right)", self.go_forward, text="→")
+        self.b_up = self.tool("go-up", "Up (Alt+Up)", self.go_up, text="↑")
+        self.b_ref = self.tool("view-refresh", "Refresh (F5)", lambda: self.page().refresh(), text="⟳")
+        for b in (self.b_back, self.b_fwd, self.b_up, self.b_ref):
+            nav.addWidget(b)
+        self.address = QtWidgets.QLineEdit()
+        self.address.returnPressed.connect(self.address_entered)
+        nav.addWidget(self.address, 3)
+        self.searchbox = QtWidgets.QLineEdit()
+        self.searchbox.setPlaceholderText("Search this folder")
+        self.searchbox.textChanged.connect(lambda t: self.page().search(t))
+        nav.addWidget(self.searchbox, 1)
+
+        bar = QtWidgets.QHBoxLayout()
+        self.b_new = self.tool("list-add", "New", None, label="New")
+        m = QtWidgets.QMenu(self)
+        m.addAction(win11ui.icon("folder-new"), "Folder", self.new_folder, QtGui.QKeySequence("Ctrl+Shift+N"))
+        m.addAction(win11ui.icon("document-new"), "Text Document", self.new_text)
+        self.b_new.setMenu(m)
+        self.b_new.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self.b_cut = self.tool("edit-cut", "Cut (Ctrl+X)", lambda: self.copy(True), label="Cut")
+        self.b_copy = self.tool("edit-copy", "Copy (Ctrl+C)", lambda: self.copy(False), label="Copy")
+        self.b_paste = self.tool("edit-paste", "Paste (Ctrl+V)", self.paste, label="Paste")
+        self.b_ren = self.tool("edit-rename", "Rename (F2)", self.rename, label="Rename")
+        self.b_del = self.tool("edit-delete", "Delete (Del)", self.trash, label="Delete")
+        self.b_view = self.tool("view-list-details", "View", None, label="View")
+        v = QtWidgets.QMenu(self)
+        v.addAction("Details", lambda: self.set_view(False))
+        v.addAction("Large icons", lambda: self.set_view(True))
+        v.addSeparator()
+        self.a_hidden = v.addAction("Hidden items", self.toggle_hidden)
+        self.a_hidden.setCheckable(True)
+        self.b_view.setMenu(v)
+        self.b_view.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self.b_empty = self.tool("trash-empty", "Empty Recycle Bin", self.empty_bin, label="Empty Recycle Bin")
+        for b in (self.b_new, self.b_cut, self.b_copy, self.b_paste, self.b_ren, self.b_del, self.b_view, self.b_empty):
+            bar.addWidget(b)
+        bar.addStretch(1)
+
+        split = QtWidgets.QSplitter()
+        self.side = QtWidgets.QListWidget()
+        self.side.setIconSize(QtCore.QSize(20, 20))
+        self.fill_side()
+        self.side.itemClicked.connect(lambda i: i.data(Qt.UserRole) and self.page().go(i.data(Qt.UserRole)))
+        split.addWidget(self.side)
+        split.addWidget(self.tabs)
+        split.setStretchFactor(1, 1)
+        split.setSizes([200, 820])
+
+        root.addLayout(nav)
+        root.addLayout(bar)
+        root.addWidget(split, 1)
+        self.status = QtWidgets.QLabel()
+        self.status.setStyleSheet("color: #b0b0b0; padding: 2px 4px")
+        root.addWidget(self.status)
+
+        for keys, fn in (
+            ("Ctrl+C", lambda: self.copy(False)), ("Ctrl+X", lambda: self.copy(True)), ("Ctrl+V", self.paste),
+            ("F2", self.rename), ("Delete", self.trash), ("Shift+Delete", self.delete_forever),
+            ("F5", lambda: self.page().refresh()), ("Alt+Left", self.go_back), ("Alt+Right", self.go_forward),
+            ("Alt+Up", self.go_up), ("Ctrl+T", lambda: self.new_tab(HOME)),
+            ("Ctrl+W", lambda: self.close_tab(self.tabs.currentIndex())),
+            ("Ctrl+L", lambda: (self.address.setFocus(), self.address.selectAll())),
+            ("Ctrl+Shift+N", self.new_folder), ("Ctrl+H", lambda: self.a_hidden.trigger()),
+            ("Ctrl+A", lambda: self.page().view_mode.selectAll()), ("Alt+Return", self.properties),
+        ):
+            QtWidgets.QShortcut(QtGui.QKeySequence(keys), self, fn)
+
+        for p in paths or [HOME]:
+            self.new_tab(p)
+        # start with the file list focused, so Ctrl+C / Delete act on files and not on the address bar
+        self.page().view_mode.setFocus()
+
+    def tool(self, icon, tip, fn, text="", label=""):
+        b = QtWidgets.QToolButton()
+        b.setToolTip(tip)
+        ic = QtGui.QIcon.fromTheme(icon)
+        if label:
+            b.setText(label)
+            b.setIcon(ic)
+            b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        elif ic.isNull():
+            b.setText(text)
+        else:
+            b.setIcon(ic)
+        b.setFocusPolicy(Qt.NoFocus)
+        if fn:
+            b.clicked.connect(fn)
+        return b
+
+    def fill_side(self):
+        entries = [
+            ("Home", HOME, "user-home"),
+            ("Desktop", xdg_dir("DESKTOP", "Desktop"), "user-desktop"),
+            ("Downloads", xdg_dir("DOWNLOAD", "Downloads"), "folder-download"),
+            ("Documents", xdg_dir("DOCUMENTS", "Documents"), "folder-documents"),
+            ("Pictures", xdg_dir("PICTURES", "Pictures"), "folder-pictures"),
+            ("Music", xdg_dir("MUSIC", "Music"), "folder-music"),
+            ("Videos", xdg_dir("VIDEOS", "Videos"), "folder-videos"),
+            (None, None, None),
+            ("This PC", THIS_PC, "computer"),
+            ("Recycle Bin", TRASH, "user-trash"),
+        ]
+        for name, path, ic in entries:
+            if name is None:
+                sep = QtWidgets.QListWidgetItem("")
+                sep.setFlags(Qt.NoItemFlags)
+                sep.setSizeHint(QtCore.QSize(10, 12))
+                self.side.addItem(sep)
+                continue
+            if path not in (THIS_PC, TRASH) and path != HOME:
+                try:
+                    os.makedirs(path, exist_ok=True)
+                except OSError:
+                    continue
+            it = QtWidgets.QListWidgetItem(win11ui.icon(ic, "folder"), name)
+            it.setData(Qt.UserRole, path)
+            self.side.addItem(it)
+
+    # ---- tabs / navigation --------------------------------------------------
+    def page(self):
+        return self.tabs.currentWidget()
+
+    def new_tab(self, path):
+        if path not in (THIS_PC, TRASH) and not os.path.isdir(path):
+            path = HOME
+        p = Page(self, path)
+        p.set_hidden(self.show_hidden)
+        p.set_view(self.icon_view)
+        p.changed.connect(self.sync)
+        self.tabs.setCurrentIndex(self.tabs.addTab(p, p.title()))
+        self.sync()
+
+    def close_tab(self, i):
+        if self.tabs.count() == 1:
+            self.close()
+            return
+        w = self.tabs.widget(i)
+        self.tabs.removeTab(i)
+        w.deleteLater()
+
+    def sync(self):
+        p = self.page()
+        if p is None or not hasattr(self, "status"):
+            return
+        self.tabs.setTabText(self.tabs.currentIndex(), p.title())
+        self.setWindowTitle(p.title() + " - File Explorer")
+        if not self.address.hasFocus():
+            self.address.setText({THIS_PC: "This PC", TRASH: "Recycle Bin"}.get(p.path, p.path))
+        sel = p.selected()
+        self.b_back.setEnabled(bool(p.back))
+        self.b_fwd.setEnabled(bool(p.fwd))
+        self.b_up.setEnabled(p.path not in (THIS_PC, "/"))
+        for b in (self.b_cut, self.b_copy, self.b_ren, self.b_del):
+            b.setEnabled(bool(sel))
+        self.b_paste.setEnabled(p.is_folder())
+        self.b_new.setEnabled(p.is_folder())
+        self.b_empty.setVisible(p.path == TRASH)
+        if p.path == TRASH:
+            self.status.setText("%d items" % p.bin.topLevelItemCount())
+        elif p.path == THIS_PC:
+            self.status.setText("%d drives" % p.pc.count())
+        else:
+            n = p.model.rowCount(p.model.index(p.path))
+            extra = ""
+            if sel:
+                size = sum(os.path.getsize(s) for s in sel if os.path.isfile(s))
+                extra = "    %d selected  %s" % (len(sel), win11ui.human(size) if size else "")
+            self.status.setText("%d items%s" % (n, extra))
+
+    def go_back(self):
+        p = self.page()
+        if p.back:
+            dest = p.back.pop()
+            here = p.path
+            if p.go(dest, record=False):
+                p.fwd.append(here)
+                self.sync()
+
+    def go_forward(self):
+        p = self.page()
+        if p.fwd:
+            dest = p.fwd.pop()
+            here = p.path
+            if p.go(dest, record=False):
+                p.back.append(here)
+                self.sync()
+
+    def go_up(self):
+        p = self.page()
+        if p.path in (THIS_PC, TRASH, "/"):
+            p.go(THIS_PC)
+        else:
+            p.go(os.path.dirname(p.path))
+
+    def address_entered(self):
+        t = self.address.text().strip().strip('"')
+        low = t.lower()
+        self.page().setFocus()
+        if low in ("this pc", "computer"):
+            self.page().go(THIS_PC)
+        elif low in ("recycle bin", "trash"):
+            self.page().go(TRASH)
+        elif low in ("cmd", "powershell"):
+            self.terminal(low)
+        elif t:
+            if low.startswith("c:"):
+                t = "/" + t[2:].replace("\\", "/").lstrip("/")
+            elif not t.startswith(("/", "~")) and self.page().is_folder():
+                t = os.path.join(self.page().path, t)
+            if os.path.isfile(os.path.expanduser(t)):
+                self.open_path(os.path.expanduser(t), self.page())
+            else:
+                self.page().go(t)
+        self.sync()
+
+    def set_view(self, icons):
+        self.icon_view = icons
+        for i in range(self.tabs.count()):
+            self.tabs.widget(i).set_view(icons)
+
+    def toggle_hidden(self):
+        self.show_hidden = self.a_hidden.isChecked()
+        for i in range(self.tabs.count()):
+            self.tabs.widget(i).set_hidden(self.show_hidden)
+
+    # ---- opening ------------------------------------------------------------
+    def open_path(self, path, page):
+        if os.path.isdir(path):
+            page.go(path)
+            return
+        low = path.lower()
+        if low.endswith((".exe", ".msi", ".bat", ".lnk")):
+            ok = win11ui.spawn(["/usr/libexec/win11-run-exe", path], os.path.dirname(path))
+        elif low.endswith(".desktop"):
+            if os.access(path, os.X_OK) or path.startswith("/usr/share/applications/") or self.confirm(
+                    "Run this shortcut?\n\n%s\n\nOnly run shortcuts from a source you trust." % path):
+                ok = win11ui.spawn(["gio", "launch", path])
+            else:
+                return
+        elif low.endswith(".sh"):
+            box = QtWidgets.QMessageBox(self)
+            box.setWindowTitle("Script")
+            box.setText("'%s' is a script." % os.path.basename(path))
+            run = box.addButton("Run", box.AcceptRole)
+            edit = box.addButton("Edit", box.ActionRole)
+            box.addButton("Cancel", box.RejectRole)
+            box.exec_()
+            if box.clickedButton() == run:
+                ok = win11ui.spawn(["konsole", "--hold", "-e", "bash", path], os.path.dirname(path))
+            elif box.clickedButton() == edit:
+                ok = win11ui.spawn(["xdg-open", path])
+            else:
+                return
+        else:
+            ok = win11ui.spawn(["xdg-open", path])
+        if not ok:
+            self.error("Couldn't open '%s'." % os.path.basename(path))
+
+    def run_as_admin(self, path):
+        if not win11ui.spawn(["/usr/libexec/win11-runas", path], os.path.dirname(path)):
+            self.error("Couldn't start it as administrator.")
+
+    def terminal(self, kind, admin=False):
+        p = self.page()
+        folder = p.path if p.is_folder() else HOME
+        kind = "cmd" if kind == "cmd" else "powershell"
+        if admin:
+            win11ui.spawn(["/usr/libexec/win11-runas", "--terminal", kind], folder)
+        else:
+            win11ui.spawn(["/usr/libexec/win11-terminal", kind, folder], folder)
+
+    # ---- file operations ----------------------------------------------------
+    def error(self, text):
+        QtWidgets.QMessageBox.warning(self, "File Explorer", text)
+
+    def confirm(self, text):
+        return QtWidgets.QMessageBox.question(self, "File Explorer", text) == QtWidgets.QMessageBox.Yes
+
+    def copy(self, cut):
+        fw = QtWidgets.QApplication.focusWidget()
+        if isinstance(fw, QtWidgets.QLineEdit):
+            fw.cut() if cut else fw.copy()
+            return
+        sel = self.page().selected()
+        if not sel:
+            return
+        clipboard_cut.clear()
+        if cut:
+            clipboard_cut.update(sel)
+        md = QtCore.QMimeData()
+        urls = [QtCore.QUrl.fromLocalFile(s) for s in sel]
+        md.setUrls(urls)
+        md.setData("application/x-kde-cutselection", b"1" if cut else b"0")
+        md.setData("x-special/gnome-copied-files",
+                   (("cut" if cut else "copy") + "\n" + "\n".join(bytes(u.toEncoded()).decode() for u in urls)).encode())
+        QtWidgets.QApplication.clipboard().setMimeData(md)
+        self.page().view_mode.viewport().update()
+
+    def paste(self):
+        fw = QtWidgets.QApplication.focusWidget()
+        if isinstance(fw, QtWidgets.QLineEdit):
+            fw.paste()
+            return
+        p = self.page()
+        md = QtWidgets.QApplication.clipboard().mimeData()
+        if not p.is_folder() or md is None or not md.hasUrls():
+            return
+        sources = [u.toLocalFile() for u in md.urls() if u.isLocalFile()]
+        cut = bytes(md.data("application/x-kde-cutselection")) == b"1"
+        if sources:
+            self.job("move" if cut else "copy", sources, p.path)
+            if cut:
+                clipboard_cut.clear()
+                QtWidgets.QApplication.clipboard().clear()
+
+    def job(self, kind, sources, target=None):
+        if not sources:
+            return
+        j = FileJob(kind, sources, target)
+        dlg = QtWidgets.QProgressDialog(self)
+        dlg.setWindowTitle({"copy": "Copying", "move": "Moving", "delete": "Deleting"}[kind])
+        dlg.setRange(0, 0)
+        dlg.setMinimumDuration(700)
+        dlg.setCancelButtonText("Cancel")
+        dlg.canceled.connect(lambda: setattr(j, "stop", True))
+        j.progress.connect(dlg.setLabelText)
+        j.failed.connect(self.error)
+
+        def done():
+            dlg.canceled.disconnect()
+            dlg.reset()
+            dlg.deleteLater()
+            self.jobs.remove(j)
+            if self.page().path == TRASH:
+                self.page().refresh()
+            self.sync()
+
+        j.finished.connect(done)
+        self.jobs.append(j)
+        dlg.setValue(0)
+        j.start()
+
+    def trash(self):
+        fw = QtWidgets.QApplication.focusWidget()
+        if isinstance(fw, QtWidgets.QLineEdit):
+            fw.del_()
+            return
+        errors = []
+        for s in self.page().selected():
+            r = subprocess.run(["gio", "trash", "--", s], capture_output=True, text=True)
+            if r.returncode:
+                errors.append(r.stderr.strip())
+        if errors and self.confirm("These items can't go to the Recycle Bin.\nDelete them permanently?\n\n" + errors[0][:300]):
+            self.job("delete", self.page().selected())
+        self.sync()
+
+    def delete_forever(self):
+        p = self.page()
+        if p.path == TRASH:
+            self.bin_delete(p.bin)
+            return
+        sel = p.selected()
+        if sel and self.confirm("Are you sure you want to permanently delete %s?" %
+                                ("'%s'" % os.path.basename(sel[0]) if len(sel) == 1 else "these %d items" % len(sel))):
+            self.job("delete", sel)
+
+    def rename(self):
+        sel = self.page().selected()
+        if len(sel) != 1:
+            return
+        old = sel[0]
+        name, ok = QtWidgets.QInputDialog.getText(self, "Rename", "New name:", text=os.path.basename(old))
+        name = name.strip()
+        if not ok or not name or name == os.path.basename(old):
+            return
+        new = os.path.join(os.path.dirname(old), name)
+        if "/" in name or name in (".", ".."):
+            self.error("A file name can't contain '/'.")
+        elif os.path.lexists(new):
+            self.error("There is already a file with that name.")
+        else:
+            try:
+                os.rename(old, new)
+            except OSError as e:
+                self.error(str(e))
+
+    def new_folder(self):
+        self.new_item("New folder", True)
+
+    def new_text(self):
+        self.new_item("New Text Document.txt", False)
+
+    def new_item(self, default, folder):
+        p = self.page()
+        if not p.is_folder():
+            return
+        name, ok = QtWidgets.QInputDialog.getText(self, "New", "Name:", text=os.path.basename(unique_path(p.path, default)))
+        name = name.strip()
+        if not ok or not name or "/" in name:
+            return
+        path = os.path.join(p.path, name)
+        try:
+            if folder:
+                os.mkdir(path)
+            else:
+                with open(path, "x", encoding="utf-8"):
+                    pass
+        except OSError as e:
+            self.error(str(e))
+
+    def properties(self):
+        p = self.page()
+        sel = p.selected() or ([p.path] if p.is_folder() else [])
+        if not sel:
+            return
+        path = sel[0]
+        try:
+            st = os.lstat(path)
+        except OSError as e:
+            self.error(str(e))
+            return
+        size = st.st_size
+        if os.path.isdir(path):
+            size, count, deadline = 0, 0, time.time() + 2
+            for base, _, files in os.walk(path):
+                for f in files:
+                    try:
+                        size += os.lstat(os.path.join(base, f)).st_size
+                        count += 1
+                    except OSError:
+                        pass
+                if time.time() > deadline:
+                    break
+        d = QtWidgets.QDialog(self)
+        d.setWindowTitle("%s Properties" % (os.path.basename(path) or path))
+        f = QtWidgets.QFormLayout(d)
+        f.addRow("Name:", QtWidgets.QLabel(os.path.basename(path) or path))
+        f.addRow("Location:", QtWidgets.QLabel(os.path.dirname(path)))
+        f.addRow("Type:", QtWidgets.QLabel("File folder" if os.path.isdir(path) else
+                                           QtCore.QMimeDatabase().mimeTypeForFile(path).comment()))
+        f.addRow("Size:", QtWidgets.QLabel("%s (%d bytes)" % (win11ui.human(size), size)))
+        f.addRow("Modified:", QtWidgets.QLabel(time.strftime("%d/%m/%Y %I:%M %p", time.localtime(st.st_mtime))))
+        ro = QtWidgets.QCheckBox("Read-only")
+        ro.setChecked(not st.st_mode & 0o200)
+        ex = QtWidgets.QCheckBox("Allow running as a program")
+        ex.setChecked(bool(st.st_mode & 0o100))
+        ex.setVisible(os.path.isfile(path))
+        f.addRow("Attributes:", ro)
+        f.addRow("", ex)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(d.accept)
+        bb.rejected.connect(d.reject)
+        f.addRow(bb)
+        if d.exec_() and not os.path.islink(path):
+            mode = st.st_mode & 0o7777
+            mode = mode & ~0o222 if ro.isChecked() else mode | 0o200
+            if os.path.isfile(path):
+                mode = mode | 0o100 if ex.isChecked() else mode & ~0o111
+            if mode != st.st_mode & 0o7777:
+                try:
+                    os.chmod(path, mode)
+                except OSError as e:
+                    self.error(str(e))
+
+    # ---- menus --------------------------------------------------------------
+    def context_menu(self, view, pos):
+        p = self.page()
+        idx = view.indexAt(pos)
+        if not idx.isValid():
+            view.clearSelection()
+        elif not view.selectionModel().isSelected(idx):
+            view.clearSelection()
+            view.selectionModel().select(
+                idx, QtCore.QItemSelectionModel.Select | QtCore.QItemSelectionModel.Rows)
+        sel = p.selected() if idx.isValid() else []
+        m = QtWidgets.QMenu(self)
+        if sel:
+            first = sel[0]
+            isdir = os.path.isdir(first)
+            m.addAction("Open", lambda: self.open_path(first, p))
+            if isdir:
+                m.addAction("Open in new tab", lambda: self.new_tab(first))
+            else:
+                low = first.lower()
+                if low.endswith((".sh", ".desktop", ".appimage", ".run", ".py")) or os.access(first, os.X_OK):
+                    if not low.endswith((".exe", ".msi", ".bat", ".lnk")):
+                        m.addAction(win11ui.icon("security-high"), "Run as administrator",
+                                    lambda: self.run_as_admin(first))
+            m.addSeparator()
+            m.addAction(win11ui.icon("edit-cut"), "Cut", lambda: self.copy(True), QtGui.QKeySequence("Ctrl+X"))
+            m.addAction(win11ui.icon("edit-copy"), "Copy", lambda: self.copy(False), QtGui.QKeySequence("Ctrl+C"))
+            m.addAction("Copy as path", lambda: QtWidgets.QApplication.clipboard().setText('"%s"' % first))
+            m.addAction(win11ui.icon("edit-rename"), "Rename", self.rename, QtGui.QKeySequence("F2"))
+            m.addAction(win11ui.icon("edit-delete"), "Delete", self.trash, QtGui.QKeySequence("Delete"))
+            m.addSeparator()
+        else:
+            m.addAction("Paste", self.paste, QtGui.QKeySequence("Ctrl+V"))
+            new = m.addMenu("New")
+            new.addAction("Folder", self.new_folder)
+            new.addAction("Text Document", self.new_text)
+            m.addSeparator()
+        m.addAction(win11ui.icon("utilities-terminal"), "Open in Command Prompt", lambda: self.terminal("cmd"))
+        m.addAction("Open in PowerShell", lambda: self.terminal("ps"))
+        m.addAction("Open PowerShell as administrator", lambda: self.terminal("ps", True))
+        m.addSeparator()
+        m.addAction("Properties", self.properties)
+        m.exec_(view.viewport().mapToGlobal(pos))
+
+    def bin_menu(self, tree, pos):
+        m = QtWidgets.QMenu(self)
+        if tree.selectedItems():
+            m.addAction("Restore", lambda: self.bin_restore(tree))
+            m.addAction("Delete permanently", lambda: self.bin_delete(tree))
+        m.addAction("Empty Recycle Bin", self.empty_bin)
+        m.exec_(tree.viewport().mapToGlobal(pos))
+
+    def bin_restore(self, tree):
+        for it in tree.selectedItems():
+            name, orig = it.data(0, Qt.UserRole)
+            if not orig or not os.path.isabs(orig):
+                continue
+            try:
+                os.makedirs(os.path.dirname(orig), exist_ok=True)
+                shutil.move(os.path.join(TRASH_DIR, "files", name),
+                            unique_path(os.path.dirname(orig), os.path.basename(orig)))
+                os.remove(os.path.join(TRASH_DIR, "info", name + ".trashinfo"))
+            except OSError as e:
+                self.error(str(e))
+        self.page().refresh()
+
+    def bin_remove(self, names):
+        for name in names:
+            path = os.path.join(TRASH_DIR, "files", name)
+            try:
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                elif os.path.lexists(path):
+                    os.remove(path)
+                info = os.path.join(TRASH_DIR, "info", name + ".trashinfo")
+                if os.path.exists(info):
+                    os.remove(info)
+            except OSError as e:
+                self.error(str(e))
+
+    def bin_delete(self, tree):
+        names = [i.data(0, Qt.UserRole)[0] for i in tree.selectedItems()]
+        if names and self.confirm("Permanently delete %d item(s)?" % len(names)):
+            self.bin_remove(names)
+            self.page().refresh()
+
+    def empty_bin(self):
+        files = os.path.join(TRASH_DIR, "files")
+        names = os.listdir(files) if os.path.isdir(files) else []
+        if names and self.confirm("Permanently delete all %d item(s) in the Recycle Bin?" % len(names)):
+            self.bin_remove(names)
+            self.page().refresh()
+
+
+def parse_arg(a):
+    if a in ("--this-pc", "computer:/", "computer:///", "pc://"):
+        return THIS_PC
+    if a in ("--trash", "trash:/", "trash:///", "trash://"):
+        return TRASH
+    if a.startswith("file://"):
+        a = unquote(urlparse(a).path)
+    a = os.path.abspath(os.path.expanduser(a))
+    return a if os.path.isdir(a) else os.path.dirname(a)
+
+
+def main():
+    app = win11ui.app(sys.argv, "File Explorer", "win11-explorer")
+    w = Window([parse_arg(a) for a in sys.argv[1:]])
+    w.show()
+    return app.exec_()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

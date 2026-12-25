@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Windows Update style app. Claude explains the pending updates and recommends;
+nothing is installed until the user presses the button and enters a password."""
+import glob
+import importlib.machinery
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+
+sys.path.insert(0, "/usr/share/win11")
+sys.path.insert(1, os.path.dirname(os.path.realpath(__file__)))
+import win11ui  # noqa: E402
+from PyQt5 import QtCore, QtGui, QtWidgets  # noqa: E402
+
+Qt = QtCore.Qt
+HELPER = "/usr/libexec/win11-update-helper"
+
+
+def load_assistant():
+    """Reuse the key storage and API call of win11-ai."""
+    path = shutil.which("win11-ai") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "win11-ai")
+    loader = importlib.machinery.SourceFileLoader("win11_ai", path)
+    spec = importlib.util.spec_from_loader("win11_ai", loader)
+    mod = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True
+    loader.exec_module(mod)
+    return mod
+
+
+def upgradable():
+    """[(package, new, old, is_security)]"""
+    try:
+        out = subprocess.run(["apt", "list", "--upgradable"], capture_output=True, text=True, timeout=60,
+                             env=dict(os.environ, LC_ALL="C")).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found = []
+    for line in out.splitlines():
+        if "/" not in line or "upgradable from:" not in line:
+            continue
+        name, rest = line.split("/", 1)
+        parts = rest.split()
+        found.append((name, parts[1], line.rsplit(":", 1)[1].strip(" ]") if "from:" in line else "",
+                      "security" in parts[0]))
+    return found
+
+
+def auto_enabled():
+    try:
+        out = subprocess.run(["apt-config", "dump", "APT::Periodic::Unattended-Upgrade"],
+                             capture_output=True, text=True, timeout=10).stdout
+        return '"1"' in out
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+class Ask(QtCore.QThread):
+    done = QtCore.pyqtSignal(str)
+
+    def __init__(self, ai, prompt, key):
+        super().__init__()
+        self.ai, self.prompt, self.key = ai, prompt, key
+
+    def run(self):
+        try:
+            self.done.emit(self.ai.ask_claude([{"role": "user", "content": self.prompt}], self.key))
+        except RuntimeError as e:
+            self.done.emit(str(e))
+
+
+class Window(QtWidgets.QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Windows Update")
+        self.setWindowIcon(win11ui.icon("system-software-update", "update-none"))
+        self.resize(780, 640)
+        self.proc = None
+        self.worker = None
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(20, 16, 20, 16)
+
+        head = QtWidgets.QHBoxLayout()
+        pic = QtWidgets.QLabel()
+        pic.setPixmap(win11ui.icon("system-software-update", "update-none").pixmap(56, 56))
+        head.addWidget(pic)
+        self.title = QtWidgets.QLabel()
+        self.title.setStyleSheet("font-size: 16pt")
+        head.addWidget(self.title, 1)
+        self.b_check = QtWidgets.QPushButton("Check for updates")
+        self.b_check.clicked.connect(lambda: self.helper("check", "Checking for updates..."))
+        self.b_install = QtWidgets.QPushButton("Install all")
+        self.b_install.setObjectName("accent")
+        self.b_install.clicked.connect(self.install)
+        head.addWidget(self.b_check)
+        head.addWidget(self.b_install)
+        lay.addLayout(head)
+
+        self.busy = QtWidgets.QProgressBar()
+        self.busy.setRange(0, 0)
+        self.busy.setTextVisible(False)
+        self.busy.hide()
+        lay.addWidget(self.busy)
+
+        self.tree = QtWidgets.QTreeWidget()
+        self.tree.setHeaderLabels(["Update", "New version", "Type"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setColumnWidth(0, 330)
+        self.tree.setColumnWidth(1, 250)
+        lay.addWidget(self.tree, 2)
+
+        row = QtWidgets.QHBoxLayout()
+        self.b_ai = QtWidgets.QPushButton("✨ Ask Claude about these updates")
+        self.b_ai.clicked.connect(self.ask)
+        row.addWidget(self.b_ai)
+        self.b_drv = QtWidgets.QPushButton("Check drivers")
+        self.b_drv.clicked.connect(self.drivers)
+        row.addWidget(self.b_drv)
+        row.addStretch(1)
+        self.auto = QtWidgets.QCheckBox("Install security updates automatically")
+        self.auto.setChecked(auto_enabled())
+        self.auto.clicked.connect(lambda on: self.helper("auto-on" if on else "auto-off", "Saving..."))
+        row.addWidget(self.auto)
+        lay.addLayout(row)
+
+        self.out = QtWidgets.QPlainTextEdit()
+        self.out.setReadOnly(True)
+        self.out.setPlaceholderText("Claude's advice and the installation log appear here.\n"
+                                    "Claude only advises - nothing is installed until you press Install.")
+        lay.addWidget(self.out, 3)
+        self.refresh()
+
+    def refresh(self):
+        self.items = upgradable()
+        self.tree.clear()
+        for name, new, _old, sec in self.items:
+            it = QtWidgets.QTreeWidgetItem([name, new, "Security" if sec else "Update"])
+            if sec:
+                it.setForeground(2, QtGui.QColor("#ffb900"))
+            self.tree.addTopLevelItem(it)
+        n = len(self.items)
+        if n:
+            self.title.setText("%d updates available" % n)
+        elif glob.glob("/var/lib/apt/lists/*Packages*"):
+            self.title.setText("You're up to date")
+        else:
+            self.title.setText("Press 'Check for updates'")
+        self.b_install.setEnabled(n > 0)
+        self.b_ai.setEnabled(n > 0)
+
+    def set_busy(self, on):
+        self.busy.setVisible(on)
+        for w in (self.b_check, self.b_install, self.b_drv, self.auto):
+            w.setEnabled(not on)
+
+    def log(self, text):
+        self.out.moveCursor(QtGui.QTextCursor.End)
+        self.out.insertPlainText(text)
+        self.out.moveCursor(QtGui.QTextCursor.End)
+
+    def helper(self, action, title):
+        if self.proc:
+            return
+        self.title.setText(title)
+        self.set_busy(True)
+        self.log("\n=== %s ===\n" % title)
+        self.proc = QtCore.QProcess(self)
+        self.proc.setProcessChannelMode(QtCore.QProcess.MergedChannels)
+        self.proc.readyReadStandardOutput.connect(
+            lambda: self.log(bytes(self.proc.readAllStandardOutput()).decode(errors="replace")))
+        self.proc.finished.connect(self.helper_done)
+        self.proc.errorOccurred.connect(self.helper_error)
+        self.proc.start("pkexec", [HELPER, action])
+
+    def helper_error(self, error):
+        if error == QtCore.QProcess.FailedToStart and self.proc:  # "finished" is not emitted in this case
+            self.log("Could not ask for administrator permission (pkexec is missing).\n")
+            self.proc.deleteLater()
+            self.proc = None
+            self.set_busy(False)
+            self.refresh()
+
+    def helper_done(self, code, _status):
+        self.proc.deleteLater()
+        self.proc = None
+        self.set_busy(False)
+        self.refresh()
+        self.auto.setChecked(auto_enabled())
+        if code in (126, 127):
+            self.log("Cancelled: administrator permission was not given.\n")
+        elif code:
+            self.log("Failed (code %d). See the messages above.\n" % code)
+            self.title.setText("Something went wrong")
+        else:
+            self.log("Done.\n")
+            if os.path.exists("/var/run/reboot-required"):
+                self.title.setText("Restart required to finish updates")
+
+    def drivers(self):
+        """List hardware that has an optional driver (for example NVIDIA) and offer to install it."""
+        if self.proc:
+            return
+        self.b_drv.setEnabled(False)
+        self.log("\n=== Drivers ===\nLooking for hardware that needs an extra driver...\n")
+        p = QtCore.QProcess(self)
+        p.setProcessChannelMode(QtCore.QProcess.MergedChannels)
+
+        def done(*_):
+            text = bytes(p.readAllStandardOutput()).decode(errors="replace").strip()
+            p.deleteLater()
+            self.b_drv.setEnabled(True)
+            if "driver   :" not in text:
+                self.log("No extra drivers are needed. The built-in drivers are in use.\n")
+                return
+            self.log(text + "\n")
+            if QtWidgets.QMessageBox.question(
+                    self, "Drivers", "Install the recommended drivers now?\nNeeds internet and a restart.") == \
+                    QtWidgets.QMessageBox.Yes:
+                self.helper("drivers", "Installing drivers...")
+
+        p.finished.connect(done)
+        p.errorOccurred.connect(lambda _: (self.log("The driver tool is not available.\n"), self.b_drv.setEnabled(True)))
+        p.start("ubuntu-drivers", ["devices"])
+
+    def install(self):
+        if QtWidgets.QMessageBox.question(
+                self, "Windows Update", "Install %d updates now?\nKeep the computer on until it finishes." %
+                len(self.items)) == QtWidgets.QMessageBox.Yes:
+            self.helper("upgrade", "Installing updates...")
+
+    def ask(self):
+        if self.worker:
+            return
+        try:
+            ai = load_assistant()
+        except (OSError, SyntaxError, ImportError):
+            self.log("\nThe Claude assistant is not installed.\n")
+            return
+        key = ai.load_key()
+        if not key:
+            k, ok = QtWidgets.QInputDialog.getText(
+                self, "مفتاح API", "الصق مفتاح Anthropic API (من console.anthropic.com).\nبيتحفظ على جهازك بس:",
+                QtWidgets.QLineEdit.Password)
+            if not ok or not k.strip():
+                return
+            ai.save_key(k)
+            key = k.strip()
+        listing = "\n".join("%s %s -> %s%s" % (n, o, v, " [security]" if s else "") for n, v, o, s in self.items[:150])
+        prompt = ("دي التحديثات المتاحة على جهازي (Ubuntu 24.04). لخّص لي بالعربي المصري وباختصار: إيه المهم "
+                  "والأمني، وهل في حاجة محتاجة إعادة تشغيل أو حذر (زي الكيرنل أو تعريف الشاشة)، وتنصحني أعمل إيه "
+                  "دلوقتي. متقترحش أوامر؛ أنا هدوس زرار Install بنفسي.\n\n" + listing)
+        self.log("\n=== Claude ===\n... \n")
+        self.b_ai.setEnabled(False)
+        self.worker = Ask(ai, prompt, key)
+        self.worker.done.connect(self.answered)
+        self.worker.start()
+
+    def answered(self, text):
+        self.worker = None
+        self.b_ai.setEnabled(bool(self.items))
+        self.log(text + "\n")
+
+    def closeEvent(self, e):
+        if self.proc:
+            QtWidgets.QMessageBox.information(self, "Windows Update", "Updates are still running. Please wait.")
+            e.ignore()
+
+
+def main():
+    app = win11ui.app(sys.argv, "Windows Update", "win11-update")
+    w = Window()
+    w.show()
+    return app.exec_()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Keep Arabic + English after installation (Alt+Shift or Win+Space switches).
+Run by the installer inside the new system; can be run again with sudo."""
+import os
+import re
+
+DEF = "/etc/default/keyboard"
+KXKB = "/etc/xdg/kxkbrc"
+OPTIONS = "grp:alt_shift_toggle,grp:win_space_toggle"
+
+
+def read():
+    conf = {}
+    try:
+        with open(DEF, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r'\s*(XKB\w+)\s*=\s*"?([^"\n]*)"?', line)
+                if m:
+                    conf[m.group(1)] = m.group(2).strip()
+    except OSError:
+        pass
+    return conf
+
+
+def main():
+    conf = read()
+    layouts = [x for x in conf.get("XKBLAYOUT", "").split(",") if x]
+    variants = conf.get("XKBVARIANT", "").split(",")
+    pairs = [(l, variants[i] if i < len(variants) else "") for i, l in enumerate(layouts)]
+    chosen = dict(pairs)
+    # English first unless another Latin layout was chosen as primary: the sign-in screen
+    # uses the first layout, and passwords are typed in Latin letters.
+    primary = [p for p in pairs[:1] if p[0] not in ("ara", "us")]
+    ordered = primary + [("us", chosen.get("us", "")), ("ara", chosen.get("ara", ""))]
+    ordered += [p for p in pairs if p[0] not in {o[0] for o in ordered}]
+    ordered = ordered[:4]  # X11 supports at most four layouts
+    names = ",".join(l for l, _ in ordered)
+    vars_ = ",".join(v for _, v in ordered)
+
+    with open(DEF, "w", encoding="utf-8") as f:
+        f.write('XKBMODEL="%s"\nXKBLAYOUT="%s"\nXKBVARIANT="%s"\nXKBOPTIONS="%s"\nBACKSPACE="guess"\n'
+                % (conf.get("XKBMODEL", "pc105"), names, vars_, OPTIONS))
+    os.makedirs(os.path.dirname(KXKB), exist_ok=True)
+    with open(KXKB, "w", encoding="utf-8") as f:
+        f.write("[Layout]\nDisplayNames=%s\nLayoutList=%s\nOptions=%s\nResetOldOptions=true\nUse=true\nVariantList=%s\n"
+                % ("," * (len(ordered) - 1), names, OPTIONS, vars_))
+
+
+if __name__ == "__main__":
+    main()

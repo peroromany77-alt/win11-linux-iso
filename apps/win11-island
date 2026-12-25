@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Dynamic Island: a small pill at the top of the screen for music, charging,
+network, USB drives and keyboard language. Hidden when there is nothing to show.
+Left click expands the music card, right click hides it."""
+import glob
+import math
+import os
+import subprocess
+import sys
+import urllib.parse
+
+sys.path.insert(0, "/usr/share/win11")
+sys.path.insert(1, os.path.dirname(os.path.realpath(__file__)))
+import win11ui  # noqa: E402
+from PyQt5 import QtCore, QtGui, QtWidgets  # noqa: E402
+
+try:
+    import dbus
+except ImportError:
+    dbus = None
+
+Qt = QtCore.Qt
+PLAYER_IF = "org.mpris.MediaPlayer2.Player"
+LANGS = {"us": "English (ENG)", "ara": "العربية (ARA)", "gb": "English (UK)", "fr": "Français", "de": "Deutsch"}
+
+
+class System:
+    """Polls the things the island can show."""
+
+    def __init__(self):
+        self.bus = None
+        if dbus:
+            try:
+                self.bus = dbus.SessionBus()
+            except dbus.DBusException:
+                pass
+
+    def media(self):
+        if not self.bus:
+            return None
+        best = None
+        try:
+            for name in self.bus.list_names():
+                if not str(name).startswith("org.mpris.MediaPlayer2."):
+                    continue
+                try:
+                    obj = self.bus.get_object(name, "/org/mpris/MediaPlayer2")
+                    props = dbus.Interface(obj, "org.freedesktop.DBus.Properties")
+                    p = props.GetAll(PLAYER_IF, timeout=1)
+                except dbus.DBusException:
+                    continue
+                meta = p.get("Metadata", {})
+                status = str(p.get("PlaybackStatus", "Stopped"))
+                if status == "Stopped":
+                    continue
+                url = str(meta.get("xesam:url", ""))
+                title = str(meta.get("xesam:title", "")) or urllib.parse.unquote(os.path.basename(url))
+                artist = meta.get("xesam:artist", [])
+                info = {
+                    "bus": str(name), "playing": status == "Playing", "title": title or "Media",
+                    "artist": ", ".join(str(a) for a in artist), "art": str(meta.get("mpris:artUrl", "")),
+                    "length": int(meta.get("mpris:length", 0)), "position": int(p.get("Position", 0)),
+                }
+                if best is None or (info["playing"] and not best["playing"]):
+                    best = info
+        except dbus.DBusException:
+            return None
+        return best
+
+    def command(self, name, method):
+        try:
+            obj = self.bus.get_object(name, "/org/mpris/MediaPlayer2")
+            getattr(dbus.Interface(obj, PLAYER_IF), method)()
+        except (dbus.DBusException, AttributeError):
+            pass
+
+    def layout(self):
+        if not self.bus:
+            return None
+        try:
+            obj = self.bus.get_object("org.kde.keyboard", "/Layouts", introspect=False)
+            kb = dbus.Interface(obj, "org.kde.KeyboardLayouts")
+            index = int(kb.getLayout(timeout=1))
+            names = kb.getLayoutsList(timeout=1)
+            return str(names[index][0])
+        except (dbus.DBusException, IndexError, ValueError, TypeError):
+            return None
+
+    @staticmethod
+    def battery():
+        for b in glob.glob("/sys/class/power_supply/BAT*"):
+            try:
+                with open(b + "/capacity") as f:
+                    pct = int(f.read())
+                with open(b + "/status") as f:
+                    state = f.read().strip()
+                return pct, state != "Discharging"
+            except (OSError, ValueError):
+                pass
+        return None
+
+    @staticmethod
+    def online():
+        for n in glob.glob("/sys/class/net/*"):
+            if os.path.basename(n) == "lo" or not os.path.exists(n + "/device"):
+                continue
+            try:
+                with open(n + "/operstate") as f:
+                    if f.read().strip() == "up":
+                        return True
+            except OSError:
+                pass
+        return False
+
+    @staticmethod
+    def drives():
+        found = set()
+        try:
+            with open("/proc/mounts") as f:
+                for line in f:
+                    point = line.split()[1]
+                    if point.startswith(("/media/", "/run/media/")):
+                        found.add(point.replace("\\040", " "))
+        except OSError:
+            pass
+        return found
+
+    @staticmethod
+    def fullscreen_active():
+        try:
+            wid = subprocess.run(["xprop", "-root", "_NET_ACTIVE_WINDOW"], capture_output=True, text=True,
+                                 timeout=1).stdout.split()[-1]
+            state = subprocess.run(["xprop", "-id", wid, "_NET_WM_STATE"], capture_output=True, text=True,
+                                   timeout=1).stdout
+            return "_NET_WM_STATE_FULLSCREEN" in state
+        except (OSError, subprocess.SubprocessError, IndexError):
+            return False
+
+
+class Island(QtWidgets.QWidget):
+    def __init__(self):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.X11BypassWindowManagerHint |
+                         Qt.Tool | Qt.WindowDoesNotAcceptFocus)
+        self.setWindowTitle("win11-island")
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setMouseTracking(True)
+        self.sys = System()
+        self.media = None
+        self.notice = None          # (icon, title, detail, accent)
+        self.expanded = False
+        self.dismissed = None       # title hidden by right click
+        self.phase = 0.0
+        self.buttons = {}
+        self.art_cache = ("", QtGui.QPixmap())
+        self.mode = "hidden"
+
+        self.anim = QtCore.QPropertyAnimation(self, b"geometry")
+        self.anim.setDuration(320)
+        self.anim.setEasingCurve(QtCore.QEasingCurve.OutBack)
+        self.anim.finished.connect(self.after_anim)
+
+        self.last_layout = self.sys.layout()
+        bat = self.sys.battery()
+        self.last_plug = bat[1] if bat else None
+        self.low_told = False
+        self.last_online = self.sys.online()
+        self.last_drives = self.sys.drives()
+
+        self.notice_timer = QtCore.QTimer(self, singleShot=True)
+        self.notice_timer.timeout.connect(self.clear_notice)
+        self.collapse_timer = QtCore.QTimer(self, singleShot=True)
+        self.collapse_timer.timeout.connect(self.collapse)
+        for ms, fn in ((700, self.poll_fast), (2500, self.poll_slow), (90, self.tick)):
+            t = QtCore.QTimer(self)
+            t.timeout.connect(fn)
+            t.start(ms)
+
+    # ---- data -----------------------------------------------------------------
+    def poll_fast(self):
+        layout = self.sys.layout()
+        if layout and self.last_layout and layout != self.last_layout:
+            self.show_notice("⌨", LANGS.get(layout, layout.upper()), "Keyboard language", "#4cc2ff", 1600)
+        self.last_layout = layout or self.last_layout
+        media = self.sys.media()
+        if media and media["title"] == self.dismissed:
+            media = None
+        self.media = media
+        if not media:
+            self.expanded = False
+        self.relayout()
+
+    def poll_slow(self):
+        bat = self.sys.battery()
+        if bat:
+            pct, plugged = bat
+            if plugged != self.last_plug:
+                self.show_notice("⚡" if plugged else "🔋", "Charging" if plugged else "On battery",
+                                 "%d%%" % pct, "#6ccb5f" if plugged else "#ffb900")
+                self.last_plug = plugged
+            if pct <= 15 and not plugged and not self.low_told:
+                self.show_notice("🪫", "Low battery", "%d%% - plug in your charger" % pct, "#ff6b6b", 6000)
+                self.low_told = True
+            elif pct > 20:
+                self.low_told = False
+        online = self.sys.online()
+        if online != self.last_online:
+            self.show_notice("🌐" if online else "⚠", "Network connected" if online else "Network disconnected", "",
+                             "#6ccb5f" if online else "#ffb900")
+            self.last_online = online
+        drives = self.sys.drives()
+        for d in drives - self.last_drives:
+            self.show_notice("💾", "Drive connected", os.path.basename(d), "#4cc2ff")
+        for d in self.last_drives - drives:
+            self.show_notice("⏏", "Drive removed", os.path.basename(d), "#b0b0b0")
+        self.last_drives = drives
+
+    def show_notice(self, icon, title, detail, accent, ms=3000):
+        self.notice = (icon, title, detail, accent)
+        self.notice_timer.start(ms)
+        self.relayout()
+
+    def clear_notice(self):
+        self.notice = None
+        self.relayout()
+
+    # ---- geometry ---------------------------------------------------------------
+    def target_rect(self, size):
+        area = QtWidgets.QApplication.primaryScreen().availableGeometry()
+        w, h = size
+        return QtCore.QRect(area.x() + (area.width() - w) // 2, area.y() + 6, w, h)
+
+    def relayout(self):
+        if self.notice:
+            mode, size = "notice", (330, 44)
+        elif self.media and self.expanded:
+            mode, size = "card", (400, 164)
+        elif self.media:
+            mode, size = "compact", (260, 36)
+        else:
+            mode, size = "hidden", (110, 24)
+        if mode != "hidden" and self.sys.fullscreen_active():
+            self.hide()
+            self.mode = "hidden"
+            return
+        if mode == self.mode:
+            self.update()
+            return
+        first = self.mode == "hidden"
+        self.mode = mode
+        self.anim.stop()
+        if first:
+            self.setGeometry(self.target_rect((110, 24)))
+            self.show()
+        self.anim.setStartValue(self.geometry())
+        self.anim.setEndValue(self.target_rect(size))
+        self.anim.start()
+
+    def after_anim(self):
+        if self.mode == "hidden":
+            self.hide()
+
+    def resizeEvent(self, _):
+        r = min(22, self.height() / 2)
+        path = QtGui.QPainterPath()
+        path.addRoundedRect(QtCore.QRectF(self.rect()), r, r)
+        self.setMask(QtGui.QRegion(path.toFillPolygon().toPolygon()))
+
+    def tick(self):
+        if self.isVisible() and self.media and self.media["playing"] and not self.notice:
+            self.phase += 0.45
+            self.update()
+
+    # ---- painting ---------------------------------------------------------------
+    def art(self):
+        url = self.media["art"]
+        if url != self.art_cache[0]:
+            pm = QtGui.QPixmap(urllib.parse.unquote(url[7:])) if url.startswith("file://") else QtGui.QPixmap()
+            self.art_cache = (url, pm)
+        return self.art_cache[1]
+
+    def draw_art(self, p, rect, radius):
+        path = QtGui.QPainterPath()
+        path.addRoundedRect(QtCore.QRectF(rect), radius, radius)
+        p.save()
+        p.setClipPath(path)
+        pm = self.art()
+        if pm.isNull():
+            g = QtGui.QLinearGradient(rect.topLeft(), rect.bottomRight())
+            g.setColorAt(0, QtGui.QColor("#7b5cff"))
+            g.setColorAt(1, QtGui.QColor("#4cc2ff"))
+            p.fillRect(rect, g)
+            f = QtGui.QFont(p.font())
+            f.setPixelSize(int(rect.height() * .55))
+            p.setFont(f)
+            p.setPen(Qt.white)
+            p.drawText(rect, Qt.AlignCenter, "♪")
+        else:
+            p.drawPixmap(rect, pm.scaled(rect.size(), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
+        p.restore()
+
+    def draw_bars(self, p, x, mid, color):
+        p.setPen(Qt.NoPen)
+        p.setBrush(QtGui.QColor(color))
+        for i in range(4):
+            h = 4 + (abs(math.sin(self.phase + i * 1.3)) * 14 if self.media["playing"] else 0)
+            p.drawRoundedRect(QtCore.QRectF(x + i * 6, mid - h / 2, 3.5, h), 1.5, 1.5)
+
+    def text(self, p, rect, value, size, color="#ffffff", bold=False, align=Qt.AlignLeft | Qt.AlignVCenter):
+        f = QtGui.QFont(self.font())
+        f.setPixelSize(size)
+        f.setBold(bold)
+        p.setFont(f)
+        p.setPen(QtGui.QColor(color))
+        p.drawText(rect, align, QtGui.QFontMetrics(f).elidedText(value, Qt.ElideRight, rect.width()))
+
+    def paintEvent(self, _):
+        p = QtGui.QPainter(self)
+        p.setRenderHints(p.Antialiasing | p.SmoothPixmapTransform | p.TextAntialiasing)
+        w, h = self.width(), self.height()
+        r = min(22, h / 2)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QtGui.QColor("#0c0c0c"))
+        p.drawRoundedRect(self.rect(), r, r)
+        self.buttons = {}
+        if self.mode == "notice" and self.notice:
+            icon, title, detail, accent = self.notice
+            self.text(p, QtCore.QRect(16, 0, 30, h), icon, 18, accent)
+            if detail:
+                self.text(p, QtCore.QRect(52, 3, w - 68, h // 2), title, 13, bold=True)
+                self.text(p, QtCore.QRect(52, h // 2 - 2, w - 68, h // 2), detail, 11, "#b8b8b8")
+            else:
+                self.text(p, QtCore.QRect(52, 0, w - 68, h), title, 13, bold=True)
+        elif self.mode == "compact" and self.media:
+            self.draw_art(p, QtCore.QRect(8, (h - 24) // 2, 24, 24), 12)
+            self.text(p, QtCore.QRect(42, 0, max(0, w - 90), h), self.media["title"], 12)
+            self.draw_bars(p, w - 36, h / 2, "#6ccb5f")
+        elif self.mode == "card" and self.media and h > 90:
+            m = self.media
+            self.draw_art(p, QtCore.QRect(18, 18, 64, 64), 16)
+            self.text(p, QtCore.QRect(96, 24, w - 140, 24), m["title"], 15, bold=True)
+            self.text(p, QtCore.QRect(96, 50, w - 140, 20), m["artist"] or "Now playing", 12, "#b8b8b8")
+            self.draw_bars(p, w - 40, 36, "#6ccb5f")
+            bar = QtCore.QRectF(20, 98, w - 40, 5)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QtGui.QColor("#3a3a3a"))
+            p.drawRoundedRect(bar, 2.5, 2.5)
+            if m["length"] > 0:
+                frac = max(0.0, min(1.0, m["position"] / m["length"]))
+                p.setBrush(QtGui.QColor("#ffffff"))
+                p.drawRoundedRect(QtCore.QRectF(bar.x(), bar.y(), bar.width() * frac, 5), 2.5, 2.5)
+            for key, glyph, dx in (("Previous", "⏮", -80), ("PlayPause", "⏸" if m["playing"] else "▶", 0),
+                                   ("Next", "⏭", 80)):
+                box = QtCore.QRect(w // 2 + dx - 22, 112, 44, 40)
+                if key == "PlayPause":
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QtGui.QColor("#ffffff"))
+                    p.drawEllipse(box.center(), 20, 20)
+                self.text(p, box, glyph, 17, "#000000" if key == "PlayPause" else "#ffffff", align=Qt.AlignCenter)
+                self.buttons[key] = box
+
+    # ---- input ------------------------------------------------------------------
+    def mousePressEvent(self, e):
+        if e.button() == Qt.RightButton:
+            if self.media:
+                self.dismissed = self.media["title"]
+                self.media = None
+            self.notice = None
+            self.expanded = False
+            self.relayout()
+            return
+        for key, box in self.buttons.items():
+            if box.contains(e.pos()) and self.media:
+                self.sys.command(self.media["bus"], key)
+                QtCore.QTimer.singleShot(150, self.poll_fast)
+                return
+        if self.media and not self.notice:
+            self.expanded = not self.expanded
+            self.relayout()
+
+    def enterEvent(self, _):
+        self.collapse_timer.stop()
+
+    def leaveEvent(self, _):
+        if self.expanded:
+            self.collapse_timer.start(1200)
+
+    def collapse(self):
+        self.expanded = False
+        self.relayout()
+
+
+def main():
+    app = win11ui.app(sys.argv, "Dynamic Island", "win11-island")
+    app.setQuitOnLastWindowClosed(False)
+    lock = QtCore.QLockFile(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "win11-island.lock"))
+    if not lock.tryLock(100):
+        return 0
+    island = Island()
+    marker = os.path.expanduser("~/.config/win11-island-welcomed")
+    if not os.path.exists(marker):
+        os.makedirs(os.path.dirname(marker), exist_ok=True)
+        open(marker, "w").close()
+        QtCore.QTimer.singleShot(1500, lambda: island.show_notice(
+            "👋", "Welcome to Win11 Linux", "Win+Z snap layouts  •  Win+Tab desktops", "#4cc2ff", 6000))
+    return app.exec_()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Claude assistant for Win11 Linux.
+
+  win11-ai            chat window (also the taskbar icon)
+  ask "question"      one question from the terminal
+  ask                 interactive chat in the terminal
+  ask --set-key       store your API key (kept in ~/.config/win11-ai/config.json, mode 600)
+
+Needs internet and your own Anthropic API key (console.anthropic.com).
+The assistant only answers. It never runs commands on this computer.
+"""
+import html
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+MODEL = os.environ.get("WIN11_AI_MODEL", "claude-sonnet-5-6")
+API_URL = os.environ.get("ANTHROPIC_API_URL", "https://api.anthropic.com/v1/messages")
+CONF_DIR = os.path.join(os.path.expanduser("~"), ".config", "win11-ai")
+CONF = os.path.join(CONF_DIR, "config.json")
+SYSTEM = (
+    "You are a helpful assistant built into Win11 Linux (Ubuntu 24.04 with KDE Plasma styled like "
+    "Windows 11). Reply in the language the user writes in (Arabic or English). Give short, practical, "
+    "step-by-step help. You cannot run commands yourself. When you suggest terminal commands, say what "
+    "each one does and warn before anything that deletes data or changes the system."
+)
+
+
+def load_key():
+    key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    if key:
+        return key
+    try:
+        with open(CONF, encoding="utf-8") as f:
+            return json.load(f).get("api_key", "").strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def save_key(key):
+    os.makedirs(CONF_DIR, mode=0o700, exist_ok=True)
+    fd = os.open(CONF, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"api_key": key.strip()}, f)
+    os.chmod(CONF, 0o600)
+
+
+def ask_claude(messages, key):
+    """messages: list of {"role": "user"|"assistant", "content": str}, starting with user."""
+    body = json.dumps(
+        {"model": MODEL, "max_tokens": 1500, "system": SYSTEM, "messages": messages}
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        API_URL,
+        data=body,
+        headers={
+            "content-type": "application/json",
+            "x-api-key": key,
+            "anthropic-version": "2023-06-01",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            data = json.load(resp)
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.load(e).get("error", {}).get("message", "")
+        except Exception:
+            detail = ""
+        if e.code in (401, 403):
+            raise RuntimeError("المفتاح مرفوض. تأكد من مفتاح API (ask --set-key). " + detail)
+        if e.code == 429:
+            raise RuntimeError("طلبات كتير أو الرصيد خلص. جرّب بعد شوية. " + detail)
+        raise RuntimeError("خطأ من الخدمة (%s). %s" % (e.code, detail))
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise RuntimeError("مفيش اتصال بالإنترنت أو الخدمة مش متاحة.")
+    parts = [b.get("text", "") for b in data.get("content", []) if b.get("type") == "text"]
+    text = "".join(parts).strip()
+    if not text:
+        raise RuntimeError("الرد جه فاضي.")
+    return text
+
+
+# ----------------------------------------------------------------- terminal
+def cli(args):
+    if args[:1] == ["--set-key"]:
+        import getpass
+        k = getpass.getpass("API key: ").strip()
+        if not k:
+            print("ما اتحفظش مفتاح.")
+            return 1
+        save_key(k)
+        print("اتحفظ.")
+        return 0
+    key = load_key()
+    if not key:
+        print("مفيش مفتاح. شغّل:  ask --set-key")
+        return 1
+    one_shot = " ".join(args).strip()
+    history = []
+    while True:
+        if one_shot:
+            q = one_shot
+        else:
+            if not sys.stdin.isatty():
+                return 0
+            try:
+                q = input("أنت> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 0
+            if not q:
+                continue
+        history.append({"role": "user", "content": q})
+        try:
+            a = ask_claude(history, key)
+        except RuntimeError as e:
+            history.pop()
+            print("خطأ:", e)
+            if one_shot:
+                return 1
+            continue
+        history.append({"role": "assistant", "content": a})
+        print(a)
+        if one_shot:
+            return 0
+
+
+# ---------------------------------------------------------------------- GUI
+def gui():
+    from PyQt5 import QtCore, QtWidgets
+
+    class Worker(QtCore.QThread):
+        done = QtCore.pyqtSignal(str, bool)
+
+        def __init__(self, msgs, key):
+            super().__init__()
+            self.msgs, self.key = msgs, key
+
+        def run(self):
+            try:
+                self.done.emit(ask_claude(self.msgs, self.key), True)
+            except RuntimeError as e:
+                self.done.emit(str(e), False)
+
+    class Win(QtWidgets.QWidget):
+        def __init__(self):
+            super().__init__()
+            self.setWindowTitle("Claude Assistant")
+            self.resize(560, 640)
+            self.history = []
+            self.worker = None
+            lay = QtWidgets.QVBoxLayout(self)
+            self.view = QtWidgets.QTextBrowser()
+            self.view.setOpenExternalLinks(True)
+            lay.addWidget(self.view, 1)
+            row = QtWidgets.QHBoxLayout()
+            self.box = QtWidgets.QLineEdit()
+            self.box.setPlaceholderText("اكتب سؤالك هنا / Ask anything")
+            self.box.returnPressed.connect(self.send)
+            self.btn = QtWidgets.QPushButton("إرسال")
+            self.btn.clicked.connect(self.send)
+            self.keybtn = QtWidgets.QPushButton("المفتاح")
+            self.keybtn.clicked.connect(self.change_key)
+            row.addWidget(self.box, 1)
+            row.addWidget(self.btn)
+            row.addWidget(self.keybtn)
+            lay.addLayout(row)
+            self.say("Claude", "أهلاً! اسألني عن أي حاجة في النظام: الشبكة، تثبيت برامج، الإعدادات. أنا بجاوب بس ومش بنفّذ أوامر على جهازك.")
+            if not load_key():
+                self.change_key()
+
+        def say(self, who, text):
+            self.view.append("<p><b>%s</b><br>%s</p>" % (html.escape(who), html.escape(text).replace("\n", "<br>")))
+
+        def change_key(self):
+            k, ok = QtWidgets.QInputDialog.getText(
+                self, "مفتاح API", "الصق مفتاح Anthropic API (من console.anthropic.com).\nبيتحفظ على جهازك بس:",
+                QtWidgets.QLineEdit.Password)
+            if ok and k.strip():
+                save_key(k)
+
+        def send(self):
+            q = self.box.text().strip()
+            if not q or self.worker is not None:
+                return
+            key = load_key()
+            if not key:
+                self.change_key()
+                key = load_key()
+                if not key:
+                    return
+            self.box.clear()
+            self.say("أنت", q)
+            self.history.append({"role": "user", "content": q})
+            self.btn.setEnabled(False)
+            self.btn.setText("...")
+            self.worker = Worker(list(self.history), key)
+            self.worker.done.connect(self.got)
+            self.worker.start()
+
+        def got(self, text, ok):
+            self.worker = None
+            self.btn.setEnabled(True)
+            self.btn.setText("إرسال")
+            if ok:
+                self.history.append({"role": "assistant", "content": text})
+                self.say("Claude", text)
+            else:
+                self.history.pop()
+                self.say("خطأ", text)
+
+    app = QtWidgets.QApplication(sys.argv)
+    w = Win()
+    w.show()
+    return app.exec_()
+
+
+if __name__ == "__main__":
+    name = os.path.basename(sys.argv[0])
+    if name == "ask" or sys.argv[1:]:
+        sys.exit(cli(sys.argv[1:]))
+    sys.exit(gui())

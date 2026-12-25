@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+"""Task Manager for Win11 Linux."""
+import collections
+import configparser
+import getpass
+import glob
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, "/usr/share/win11")
+sys.path.insert(1, os.path.dirname(os.path.realpath(__file__)))
+import psutil  # noqa: E402
+import win11ui  # noqa: E402
+from PyQt5 import QtCore, QtGui, QtWidgets  # noqa: E402
+
+Qt = QtCore.Qt
+ME = getpass.getuser()
+CPUS = psutil.cpu_count() or 1
+SORT = Qt.UserRole + 1
+
+
+class Row(QtWidgets.QTreeWidgetItem):
+    def __lt__(self, other):
+        col = self.treeWidget().sortColumn() if self.treeWidget() else 0
+        a, b = self.data(col, SORT), other.data(col, SORT)
+        if a is None or b is None:
+            return self.text(col).lower() < other.text(col).lower()
+        return a < b
+
+
+def window_pids():
+    """PIDs that own a normal top-level window."""
+    try:
+        out = subprocess.run(["wmctrl", "-lpx"], capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    pids = set()
+    for line in out.splitlines():
+        f = line.split(None, 5)
+        if len(f) >= 5 and f[1] != "-1" and not f[3].startswith(("plasmashell.", "win11-island")):
+            pids.add(int(f[2]))
+    return pids
+
+
+def heat(pct):
+    if pct <= 0.05:
+        return QtGui.QBrush()
+    return QtGui.QBrush(QtGui.QColor(76, 194, 255, int(min(150, 18 + pct * 2.4))))
+
+
+class Processes(QtWidgets.QWidget):
+    COLS = ["Name", "PID", "User", "Status", "CPU", "Memory", "Disk"]
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.procs, self.items, self.io = {}, {}, {}
+        self.last = time.monotonic()
+        lay = QtWidgets.QVBoxLayout(self)
+        top = QtWidgets.QHBoxLayout()
+        self.search = QtWidgets.QLineEdit()
+        self.search.setPlaceholderText("Search by name or PID")
+        self.search.textChanged.connect(self.filter)
+        top.addWidget(self.search, 1)
+        run = QtWidgets.QPushButton("Run new task")
+        run.clicked.connect(self.run_task)
+        self.end = QtWidgets.QPushButton("End task")
+        self.end.clicked.connect(lambda: self.kill(False))
+        top.addWidget(run)
+        top.addWidget(self.end)
+        lay.addLayout(top)
+
+        self.tree = QtWidgets.QTreeWidget()
+        self.tree.setHeaderLabels(self.COLS)
+        self.tree.setSortingEnabled(True)
+        self.tree.sortByColumn(4, Qt.DescendingOrder)
+        self.tree.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self.menu)
+        self.tree.itemSelectionChanged.connect(lambda: self.end.setEnabled(bool(self.pids())))
+        self.tree.header().setStretchLastSection(False)
+        self.tree.header().setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
+        for i, w in ((1, 70), (2, 90), (3, 80), (4, 70), (5, 100), (6, 90)):
+            self.tree.setColumnWidth(i, w)
+        self.apps = QtWidgets.QTreeWidgetItem(self.tree, ["Apps"])
+        self.bg = QtWidgets.QTreeWidgetItem(self.tree, ["Background processes"])
+        for g in (self.apps, self.bg):
+            g.setFlags(Qt.ItemIsEnabled)
+            g.setExpanded(True)
+            f = g.font(0)
+            f.setBold(True)
+            g.setFont(0, f)
+        lay.addWidget(self.tree)
+        self.end.setEnabled(False)
+        QtWidgets.QShortcut(QtGui.QKeySequence("Delete"), self.tree, lambda: self.kill(False))
+
+    def pids(self):
+        return [i.data(0, Qt.UserRole) for i in self.tree.selectedItems() if i.data(0, Qt.UserRole)]
+
+    def update_data(self):
+        now = time.monotonic()
+        dt = max(0.1, now - self.last)
+        self.last = now
+        windows = window_pids()
+        alive = set()
+        self.tree.setSortingEnabled(False)
+        for pid in psutil.pids():
+            p = self.procs.get(pid)
+            try:
+                if p is None or not p.is_running():
+                    p = self.procs[pid] = psutil.Process(pid)
+                    p.cpu_percent(None)
+                with p.oneshot():
+                    if p.ppid() == 2 or pid == 2:  # kernel threads
+                        continue
+                    name = p.name()
+                    cpu = p.cpu_percent(None) / CPUS
+                    mem = p.memory_info().rss
+                    user = p.username()
+                    status = "Suspended" if p.status() == psutil.STATUS_STOPPED else ""
+                    if len(name) >= 15:
+                        cl = p.cmdline()
+                        for part in cl[:2]:
+                            base = os.path.basename(part)
+                            if base.startswith(name):
+                                name = base
+                                break
+                    elif name.startswith("python"):
+                        cl = p.cmdline()
+                        if len(cl) > 1 and not cl[1].startswith("-"):
+                            name = os.path.basename(cl[1])
+                try:
+                    c = p.io_counters()
+                    total = c.read_bytes + c.write_bytes
+                    disk = max(0, total - self.io.get(pid, total)) / dt
+                    self.io[pid] = total
+                except (psutil.Error, AttributeError):
+                    disk = 0
+            except (psutil.Error, OSError):
+                continue
+            alive.add(pid)
+            parent = self.apps if pid in windows else self.bg
+            item = self.items.get(pid)
+            if item is None:
+                item = self.items[pid] = Row()
+                item.setData(0, Qt.UserRole, pid)
+                parent.addChild(item)
+            elif item.parent() is not parent:
+                selected = item.isSelected()
+                item.parent().removeChild(item)
+                parent.addChild(item)
+                item.setSelected(selected)
+            mem_pct = mem * 100 / psutil.virtual_memory().total
+            values = [(name, None), (str(pid), pid), (user, None), (status, None),
+                      ("%.1f%%" % cpu, cpu), (win11ui.human(mem), mem),
+                      (win11ui.human(disk) + "/s" if disk else "0", disk)]
+            for col, (text, key) in enumerate(values):
+                if item.text(col) != text:
+                    item.setText(col, text)
+                if key is not None:
+                    item.setData(col, SORT, key)
+                    item.setTextAlignment(col, Qt.AlignRight | Qt.AlignVCenter)
+            item.setBackground(4, heat(cpu))
+            item.setBackground(5, heat(mem_pct * 2))
+        for pid in set(self.items) - alive:
+            item = self.items.pop(pid)
+            if item.parent():
+                item.parent().removeChild(item)
+            self.procs.pop(pid, None)
+            self.io.pop(pid, None)
+        self.tree.setSortingEnabled(True)
+        self.apps.setText(0, "Apps (%d)" % self.apps.childCount())
+        self.bg.setText(0, "Background processes (%d)" % self.bg.childCount())
+        self.filter()
+
+    def filter(self):
+        q = self.search.text().lower()
+        for pid, item in self.items.items():
+            item.setHidden(bool(q) and q not in item.text(0).lower() and q != str(pid))
+
+    def kill(self, tree):
+        pids = self.pids()
+        if not pids:
+            return
+        targets = []
+        for pid in pids:
+            try:
+                p = psutil.Process(pid)
+                if tree:
+                    targets += p.children(recursive=True)
+                targets.append(p)
+            except psutil.Error:
+                pass
+        critical = {"systemd", "Xorg", "sddm", "kwin_x11", "plasmashell", "dbus-daemon"}
+        names = []
+        for p in targets:
+            try:
+                if p.pid == 1 or p.name() in critical:
+                    names.append(p.name())
+            except psutil.Error:
+                pass
+        if names and QtWidgets.QMessageBox.warning(
+                self, "Task Manager", "Ending '%s' can close your session and lose unsaved work.\nContinue?" % names[0],
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
+            return
+        denied = []
+        for p in targets:
+            try:
+                p.terminate()
+            except psutil.AccessDenied:
+                denied.append(p)
+            except psutil.NoSuchProcess:
+                pass
+        _, still = psutil.wait_procs([p for p in targets if p not in denied], timeout=1.5)
+        for p in still:
+            try:
+                p.kill()
+            except psutil.Error:
+                pass
+        if denied:
+            win11ui.spawn(["pkexec", "kill", "-TERM"] + [str(p.pid) for p in denied])
+        QtCore.QTimer.singleShot(400, self.update_data)
+
+    def open_location(self, pid):
+        try:
+            exe = psutil.Process(pid).exe()
+        except psutil.Error:
+            exe = ""
+        if exe:
+            win11ui.spawn(["win11-explorer", os.path.dirname(exe)])
+        else:
+            QtWidgets.QMessageBox.information(self, "Task Manager", "Windows can't open this location (access denied).")
+
+    def set_priority(self, pid, value):
+        try:
+            psutil.Process(pid).nice(value)
+        except psutil.AccessDenied:
+            win11ui.spawn(["pkexec", "renice", "-n", str(value), "-p", str(pid)])
+        except psutil.Error:
+            pass
+
+    def menu(self, pos):
+        item = self.tree.itemAt(pos)
+        if item is None or not item.data(0, Qt.UserRole):
+            return
+        pid = item.data(0, Qt.UserRole)
+        m = QtWidgets.QMenu(self)
+        m.addAction("End task", lambda: self.kill(False))
+        m.addAction("End process tree", lambda: self.kill(True))
+        pr = m.addMenu("Set priority")
+        for label, value in (("High", -10), ("Above normal", -5), ("Normal", 0), ("Below normal", 5), ("Low", 15)):
+            pr.addAction(label, lambda _=False, v=value: self.set_priority(pid, v))
+        m.addSeparator()
+        m.addAction("Open file location", lambda: self.open_location(pid))
+        m.addAction("Search online", lambda: win11ui.spawn(
+            ["xdg-open", "https://duckduckgo.com/?q=linux+process+" + item.text(0)]))
+        m.exec_(self.tree.viewport().mapToGlobal(pos))
+
+    def run_task(self):
+        d = QtWidgets.QDialog(self)
+        d.setWindowTitle("Create new task")
+        d.setMinimumWidth(420)
+        lay = QtWidgets.QVBoxLayout(d)
+        lay.addWidget(QtWidgets.QLabel("Type the name of a program, folder, document, or Internet resource."))
+        edit = QtWidgets.QLineEdit()
+        lay.addWidget(edit)
+        admin = QtWidgets.QCheckBox("Create this task with administrative privileges")
+        lay.addWidget(admin)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(d.accept)
+        bb.rejected.connect(d.reject)
+        lay.addWidget(bb)
+        if not d.exec_() or not edit.text().strip():
+            return
+        text = edit.text().strip()
+        aliases = {"cmd": "cmd", "cmd.exe": "cmd", "powershell": "powershell", "powershell.exe": "powershell",
+                   "pwsh": "powershell"}
+        if text.lower() in aliases:
+            kind = aliases[text.lower()]
+            ok = win11ui.spawn(["/usr/libexec/win11-runas", "--terminal", kind] if admin.isChecked()
+                               else ["/usr/libexec/win11-terminal", kind])
+        else:
+            text = {"explorer": "win11-explorer", "explorer.exe": "win11-explorer", "taskmgr": "win11-taskmgr",
+                    "notepad": "kate", "control": "systemsettings5"}.get(text.lower(), text)
+            if "://" in text or os.path.exists(os.path.expanduser(text)) and not os.access(os.path.expanduser(text), os.X_OK):
+                cmd = ["xdg-open", os.path.expanduser(text)]
+            else:
+                try:
+                    cmd = shlex.split(text)
+                except ValueError:
+                    cmd = [text]
+            if admin.isChecked():
+                cmd = ["/usr/libexec/win11-runas"] + cmd
+            ok = win11ui.spawn(cmd)
+        if not ok:
+            QtWidgets.QMessageBox.warning(self, "Task Manager", "Can't find '%s'." % edit.text())
+
+
+class Graph(QtWidgets.QWidget):
+    def __init__(self, color, maximum=100.0):
+        super().__init__()
+        self.color = QtGui.QColor(color)
+        self.maximum = maximum
+        self.values = collections.deque([0.0] * 60, maxlen=60)
+        self.setMinimumHeight(120)
+
+    def push(self, v):
+        self.values.append(v)
+        self.update()
+
+    def paintEvent(self, _):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(p.Antialiasing)
+        r = self.rect().adjusted(0, 0, -1, -1)
+        p.fillRect(r, QtGui.QColor("#191919"))
+        grid = QtGui.QColor(self.color)
+        grid.setAlpha(45)
+        p.setPen(grid)
+        for i in range(1, 5):
+            y = r.height() * i // 5
+            p.drawLine(0, y, r.width(), y)
+        for i in range(1, 10):
+            x = r.width() * i // 10
+            p.drawLine(x, 0, x, r.height())
+        top = self.maximum or max(1.0, max(self.values) * 1.2)
+        n = len(self.values) - 1
+        pts = [QtCore.QPointF(r.width() * i / n, r.height() - min(1.0, v / top) * (r.height() - 2))
+               for i, v in enumerate(self.values)]
+        area = QtGui.QPolygonF([QtCore.QPointF(0, r.height())] + pts + [QtCore.QPointF(r.width(), r.height())])
+        fill = QtGui.QColor(self.color)
+        fill.setAlpha(50)
+        p.setPen(Qt.NoPen)
+        p.setBrush(fill)
+        p.drawPolygon(area)
+        p.setPen(QtGui.QPen(self.color, 1.6))
+        p.drawPolyline(QtGui.QPolygonF(pts))
+        p.setPen(self.color)
+        p.drawRect(r)
+
+
+def cpu_name():
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return "Processor"
+
+
+def gpu_name():
+    try:
+        out = subprocess.run(["lspci"], capture_output=True, text=True, timeout=4).stdout
+    except (OSError, subprocess.SubprocessError):
+        return "Unknown"
+    names = [line.split(": ", 1)[1] for line in out.splitlines()
+             if ("VGA compatible" in line or "3D controller" in line or "Display controller" in line) and ": " in line]
+    return "\n".join(names) or "Unknown"
+
+
+class Performance(QtWidgets.QWidget):
+    def __init__(self):
+        super().__init__()
+        lay = QtWidgets.QHBoxLayout(self)
+        self.list = QtWidgets.QListWidget()
+        self.list.setFixedWidth(210)
+        self.stack = QtWidgets.QStackedWidget()
+        lay.addWidget(self.list)
+        lay.addWidget(self.stack, 1)
+        self.list.currentRowChanged.connect(self.stack.setCurrentIndex)
+        self.pages = {}
+        self.add("cpu", "CPU", cpu_name(), "#4cc2ff", 100)
+        self.add("mem", "Memory", win11ui.human(psutil.virtual_memory().total), "#b384ff", 100)
+        self.add("disk", "Disk (C:)", "Read + write per second", "#6ccb5f", None)
+        self.add("net", "Network", "Received + sent per second", "#ff9d5c", None)
+        item = QtWidgets.QListWidgetItem("GPU")
+        self.list.addItem(item)
+        g = QtWidgets.QLabel("Graphics adapter\n\n" + gpu_name())
+        g.setAlignment(Qt.AlignTop)
+        g.setWordWrap(True)
+        g.setStyleSheet("padding: 14px; font-size: 12pt")
+        self.stack.addWidget(g)
+        self.list.setCurrentRow(0)
+        psutil.cpu_percent(None)
+        self.disk_last = self.disk_total()
+        self.net_last = self.net_total()
+        self.last = time.monotonic()
+
+    def add(self, key, title, sub, color, maximum):
+        self.list.addItem(QtWidgets.QListWidgetItem(title))
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+        head = QtWidgets.QHBoxLayout()
+        t = QtWidgets.QLabel(title)
+        t.setStyleSheet("font-size: 18pt")
+        s = QtWidgets.QLabel(sub)
+        s.setStyleSheet("color: #b0b0b0")
+        s.setWordWrap(True)
+        s.setAlignment(Qt.AlignRight)
+        head.addWidget(t)
+        head.addWidget(s, 1)
+        v.addLayout(head)
+        graph = Graph(color, maximum)
+        v.addWidget(graph, 1)
+        stats = QtWidgets.QLabel()
+        stats.setStyleSheet("font-size: 11pt")
+        stats.setWordWrap(True)
+        v.addWidget(stats)
+        self.stack.addWidget(w)
+        self.pages[key] = (graph, stats, self.list.count() - 1, title)
+
+    def disk_total(self):
+        c = psutil.disk_io_counters()
+        return (c.read_bytes, c.write_bytes) if c else (0, 0)
+
+    def net_total(self):
+        c = psutil.net_io_counters(pernic=True)
+        r = sum(v.bytes_recv for k, v in c.items() if k != "lo")
+        s = sum(v.bytes_sent for k, v in c.items() if k != "lo")
+        return (r, s)
+
+    def show_values(self, key, value, summary, text):
+        graph, stats, row, title = self.pages[key]
+        graph.push(value)
+        stats.setText(text)
+        self.list.item(row).setText("%s\n%s" % (title, summary))
+
+    def update_data(self):
+        now = time.monotonic()
+        dt = max(0.1, now - self.last)
+        self.last = now
+        cpu = psutil.cpu_percent(None)
+        freq = psutil.cpu_freq()
+        up = int(time.time() - psutil.boot_time())
+        self.show_values("cpu", cpu, "%d%%" % cpu,
+                         "Utilization: %d%%    Speed: %s    Logical processors: %d\nProcesses: %d    Up time: %d:%02d:%02d" %
+                         (cpu, "%.2f GHz" % (freq.current / 1000) if freq else "-", CPUS, len(psutil.pids()),
+                          up // 3600, up % 3600 // 60, up % 60))
+        m = psutil.virtual_memory()
+        sw = psutil.swap_memory()
+        self.show_values("mem", m.percent, "%s (%d%%)" % (win11ui.human(m.used), m.percent),
+                         "In use: %s    Available: %s    Total: %s\nSwap: %s of %s" %
+                         (win11ui.human(m.used), win11ui.human(m.available), win11ui.human(m.total),
+                          win11ui.human(sw.used), win11ui.human(sw.total)))
+        d = self.disk_total()
+        rd, wr = (max(0, d[0] - self.disk_last[0]) / dt, max(0, d[1] - self.disk_last[1]) / dt)
+        self.disk_last = d
+        u = psutil.disk_usage("/")
+        self.show_values("disk", rd + wr, win11ui.human(rd + wr) + "/s",
+                         "Read: %s/s    Write: %s/s\nCapacity: %s    Free: %s" %
+                         (win11ui.human(rd), win11ui.human(wr), win11ui.human(u.total), win11ui.human(u.free)))
+        n = self.net_total()
+        rx, tx = (max(0, n[0] - self.net_last[0]) / dt, max(0, n[1] - self.net_last[1]) / dt)
+        self.net_last = n
+        addrs = []
+        for nic, lst in psutil.net_if_addrs().items():
+            if nic != "lo":
+                addrs += ["%s: %s" % (nic, a.address) for a in lst if a.family == 2]
+        self.show_values("net", rx + tx, win11ui.human(rx + tx) + "/s",
+                         "Receive: %s/s    Send: %s/s\n%s" %
+                         (win11ui.human(rx), win11ui.human(tx), "   ".join(addrs) or "Not connected"))
+
+
+class Startup(QtWidgets.QWidget):
+    SYSTEM = ("org.kde.", "polkit", "plasma", "baloo", "kaccess", "xdg-user-dirs", "at-spi", "gmenu", "klipper",
+              "powerdevil", "kglobalaccel", "kwalletd", "pam_kwallet", "xembedsniproxy", "geoclue", "org.gnome.")
+
+    def __init__(self):
+        super().__init__()
+        self.user_dir = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "autostart")
+        lay = QtWidgets.QVBoxLayout(self)
+        top = QtWidgets.QHBoxLayout()
+        top.addWidget(QtWidgets.QLabel("Apps that start when you sign in"), 1)
+        self.btn = QtWidgets.QPushButton("Disable")
+        self.btn.clicked.connect(self.toggle)
+        self.btn.setEnabled(False)
+        top.addWidget(self.btn)
+        lay.addLayout(top)
+        self.tree = QtWidgets.QTreeWidget()
+        self.tree.setHeaderLabels(["Name", "Status", "Command"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setColumnWidth(0, 280)
+        self.tree.setColumnWidth(1, 90)
+        self.tree.itemSelectionChanged.connect(self.selection)
+        lay.addWidget(self.tree)
+        self.load()
+
+    def read(self, path):
+        cp = configparser.ConfigParser(interpolation=None, strict=False)
+        cp.optionxform = str
+        try:
+            cp.read(path, encoding="utf-8")
+            return dict(cp["Desktop Entry"])
+        except (configparser.Error, KeyError, UnicodeError, OSError):
+            return None
+
+    def load(self):
+        self.tree.clear()
+        files = {}
+        for d in ("/etc/xdg/autostart", self.user_dir):
+            for f in glob.glob(os.path.join(d, "*.desktop")):
+                files[os.path.basename(f)] = f
+        for name, path in sorted(files.items()):
+            e = self.read(path)
+            if not e or name.startswith(self.SYSTEM) or e.get("NoDisplay", "").lower() == "true":
+                continue
+            if "OnlyShowIn" in e and "KDE" not in e["OnlyShowIn"]:
+                continue
+            on = e.get("Hidden", "").lower() != "true"
+            it = QtWidgets.QTreeWidgetItem([e.get("Name", name), "Enabled" if on else "Disabled", e.get("Exec", "")])
+            it.setIcon(0, win11ui.icon(e.get("Icon", "application-x-executable"), "application-x-executable"))
+            it.setData(0, Qt.UserRole, (name, path, on))
+            self.tree.addTopLevelItem(it)
+
+    def selection(self):
+        sel = self.tree.selectedItems()
+        self.btn.setEnabled(bool(sel))
+        if sel:
+            self.btn.setText("Disable" if sel[0].data(0, Qt.UserRole)[2] else "Enable")
+
+    def toggle(self):
+        sel = self.tree.selectedItems()
+        if not sel:
+            return
+        name, path, on = sel[0].data(0, Qt.UserRole)
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                lines = [ln for ln in f.read().splitlines() if not ln.startswith("Hidden=")]
+            if on:
+                at = next((i for i, ln in enumerate(lines) if ln.strip() == "[Desktop Entry]"), 0)
+                lines.insert(at + 1, "Hidden=true")
+            os.makedirs(self.user_dir, exist_ok=True)
+            with open(os.path.join(self.user_dir, name), "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+        except OSError as e:
+            QtWidgets.QMessageBox.warning(self, "Task Manager", str(e))
+        self.load()
+        self.selection()
+
+
+class Users(QtWidgets.QTreeWidget):
+    def __init__(self):
+        super().__init__()
+        self.setHeaderLabels(["User", "Processes", "CPU", "Memory", "Signed in"])
+        self.setRootIsDecorated(False)
+        self.setColumnWidth(0, 220)
+        self.procs = {}
+
+    def update_data(self):
+        total = collections.defaultdict(lambda: [0, 0.0, 0])
+        for p in psutil.process_iter():
+            try:
+                q = self.procs.setdefault(p.pid, p)
+                u = total[q.username()]
+                u[0] += 1
+                u[1] += q.cpu_percent(None) / CPUS
+                u[2] += q.memory_info().rss
+            except psutil.Error:
+                pass
+        signed = {u.name: time.strftime("%H:%M", time.localtime(u.started)) for u in psutil.users()}
+        signed.setdefault(ME, "this session")
+        self.clear()
+        for name in sorted(set(signed) | {"root"}):
+            n, cpu, mem = total.get(name, (0, 0, 0))
+            self.addTopLevelItem(QtWidgets.QTreeWidgetItem(
+                [name, str(n), "%.1f%%" % cpu, win11ui.human(mem), signed.get(name, "-")]))
+
+
+class Services(QtWidgets.QWidget):
+    def __init__(self):
+        super().__init__()
+        lay = QtWidgets.QVBoxLayout(self)
+        top = QtWidgets.QHBoxLayout()
+        self.search = QtWidgets.QLineEdit()
+        self.search.setPlaceholderText("Search services")
+        self.search.textChanged.connect(self.filter)
+        top.addWidget(self.search, 1)
+        for label, verb in (("Start", "start"), ("Stop", "stop"), ("Restart", "restart")):
+            b = QtWidgets.QPushButton(label)
+            b.clicked.connect(lambda _=False, v=verb: self.act(v))
+            top.addWidget(b)
+        lay.addLayout(top)
+        self.tree = QtWidgets.QTreeWidget()
+        self.tree.setHeaderLabels(["Name", "Status", "Description"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setSortingEnabled(True)
+        self.tree.sortByColumn(0, Qt.AscendingOrder)
+        self.tree.setColumnWidth(0, 260)
+        self.tree.setColumnWidth(1, 90)
+        lay.addWidget(self.tree)
+
+    def load(self):
+        keep = self.tree.currentItem().text(0) if self.tree.currentItem() else None
+        try:
+            out = subprocess.run(["systemctl", "list-units", "--type=service", "--all", "--no-pager", "--output=json"],
+                                 capture_output=True, text=True, timeout=15).stdout
+            units = json.loads(out)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            units = []
+        self.tree.clear()
+        for u in units:
+            if u.get("load") == "not-found":
+                continue
+            it = QtWidgets.QTreeWidgetItem([u["unit"].rsplit(".", 1)[0],
+                                            "Running" if u.get("sub") == "running" else "Stopped",
+                                            u.get("description", "")])
+            self.tree.addTopLevelItem(it)
+            if it.text(0) == keep:
+                self.tree.setCurrentItem(it)
+        self.filter()
+
+    def filter(self):
+        q = self.search.text().lower()
+        for i in range(self.tree.topLevelItemCount()):
+            it = self.tree.topLevelItem(i)
+            it.setHidden(bool(q) and q not in (it.text(0) + it.text(2)).lower())
+
+    def act(self, verb):
+        it = self.tree.currentItem()
+        if not it:
+            return
+        unit = it.text(0) + ".service"
+        proc = QtCore.QProcess(self)
+
+        def done(code, _status):
+            if code not in (0, 126, 127):
+                QtWidgets.QMessageBox.warning(self, "Services", bytes(proc.readAllStandardError()).decode(errors="replace"))
+            self.load()
+            proc.deleteLater()
+
+        proc.finished.connect(done)
+        proc.start("pkexec", ["systemctl", verb, unit])
+
+
+class Window(QtWidgets.QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Task Manager")
+        self.setWindowIcon(win11ui.icon("utilities-system-monitor", "ksysguardd"))
+        self.resize(900, 600)
+        central = QtWidgets.QWidget()
+        self.setCentralWidget(central)
+        lay = QtWidgets.QHBoxLayout(central)
+        lay.setContentsMargins(6, 6, 6, 6)
+        nav = QtWidgets.QListWidget()
+        nav.setFixedWidth(150)
+        nav.setStyleSheet("QListWidget { background: #202020 } QListWidget::item { padding: 9px 8px }")
+        self.stack = QtWidgets.QStackedWidget()
+        lay.addWidget(nav)
+        lay.addWidget(self.stack, 1)
+        self.processes, self.performance = Processes(self), Performance()
+        self.startup, self.users, self.services = Startup(), Users(), Services()
+        for name, ic, page in (
+            ("Processes", "view-list-tree", self.processes),
+            ("Performance", "utilities-system-monitor", self.performance),
+            ("Startup apps", "system-run", self.startup),
+            ("Users", "system-users", self.users),
+            ("Services", "preferences-system-services", self.services),
+        ):
+            nav.addItem(QtWidgets.QListWidgetItem(win11ui.icon(ic, "application-x-executable"), name))
+            self.stack.addWidget(page)
+        nav.currentRowChanged.connect(self.switch)
+        nav.setCurrentRow(0)
+        self.timer = QtCore.QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(2000)
+        self.tick()
+
+    def switch(self, row):
+        self.stack.setCurrentIndex(row)
+        page = self.stack.currentWidget()
+        if page is self.services:
+            self.services.load()
+        elif page is self.users:
+            self.users.update_data()
+
+    def tick(self):
+        self.performance.update_data()
+        page = self.stack.currentWidget()
+        if page is self.processes:
+            self.processes.update_data()
+        elif page is self.users:
+            self.users.update_data()
+
+
+def main():
+    app = win11ui.app(sys.argv, "Task Manager", "win11-taskmgr")
+    lock = QtCore.QLockFile(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "win11-taskmgr.lock"))
+    if not lock.tryLock(100):
+        subprocess.run(["wmctrl", "-a", "Task Manager"], check=False)
+        return 0
+    w = Window()
+    w.show()
+    return app.exec_()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
