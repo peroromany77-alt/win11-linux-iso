@@ -12,6 +12,7 @@ The assistant only answers. It never runs commands on this computer.
 import html
 import json
 import os
+import shutil
 import sys
 import urllib.error
 import urllib.request
@@ -20,9 +21,10 @@ MODEL = os.environ.get("WIN11_AI_MODEL", "claude-sonnet-5-6")
 API_URL = os.environ.get("ANTHROPIC_API_URL", "https://api.anthropic.com/v1/messages")
 CONF_DIR = os.path.join(os.path.expanduser("~"), ".config", "win11-ai")
 CONF = os.path.join(CONF_DIR, "config.json")
+WHERE = ("Wild OS (Debian 13 with KDE Plasma 6)" if shutil.which("wildos-settings")
+         else "Win11 Linux (Ubuntu 24.04 with KDE Plasma styled like Windows 11)")
 SYSTEM = (
-    "You are a helpful assistant built into Win11 Linux (Ubuntu 24.04 with KDE Plasma styled like "
-    "Windows 11). Reply in the language the user writes in (Arabic or English). Give short, practical, "
+    "You are a helpful assistant built into " + WHERE + ". Reply in the language the user writes in (Arabic or English). Give short, practical, "
     "step-by-step help. You cannot run commands yourself. When you suggest terminal commands, say what "
     "each one does and warn before anything that deletes data or changes the system."
 )

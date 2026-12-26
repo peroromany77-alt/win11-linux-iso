@@ -10,6 +10,20 @@ translate() only builds a list of steps; it never runs anything itself:
 It returns None when it has no translation (Command Prompt then handles the command itself).
 """
 import re
+import shutil
+
+# The same file also runs on Wild OS (the win11-extras package), which has its own apps.
+WILDOS = shutil.which("wildos-settings") is not None
+OS_NAME = "Wild OS" if WILDOS else "Win11 Linux"
+
+
+def pick(*choices):
+    """The first of these commands whose program is installed (else the last one)."""
+    for argv in choices:
+        if shutil.which(argv[0]):
+            return list(argv)
+    return list(choices[-1])
+
 
 PKG = re.compile(r"^[a-z0-9]([a-z0-9.+-]*[a-z0-9+])?$")
 NAME = re.compile(r"^[a-z_][a-z0-9_-]{0,30}$")
@@ -277,7 +291,7 @@ def translate(name, args, path=lambda p: p, wifi=(), has_lists=True, admin=False
         nums = [a for a in low if a.isdigit()]
         return [("run", ["sleep", nums[0]])] if nums else _bad("Use: timeout /t 5")
     if name == "control":
-        return [("open", ["systemsettings5"])]
+        return [("open", pick(["wildos-settings"], ["systemsettings5"]))]
     if name == "calc":
         return [("open", ["kcalc"])]
     if name == "winver":
@@ -285,14 +299,16 @@ def translate(name, args, path=lambda p: p, wifi=(), has_lists=True, admin=False
     if name in ("devmgmt.msc", "msinfo32"):
         return [("open", ["kinfocenter"])]
     if name == "services.msc":
-        return [("say", "Opening Task Manager: choose Services on the left."), ("open", ["win11-taskmgr"])]
+        return [("say", "Opening Task Manager: choose Services on the left."), ("open", pick(["wildos-taskmanager"], ["win11-taskmgr"]))]
     if name == "appwiz.cpl":
-        return [("open", ["plasma-discover"])]
+        return [("open", pick(["wildos-settings", "--page", "installedapps"], ["plasma-discover"]))]
     if name == "ncpa.cpl":
-        return [("open", ["kcmshell5", "kcm_networkmanagement"])]
+        return [("open", pick(["wildos-settings", "--page", "network"], ["kcmshell5", "kcm_networkmanagement"]))]
     if name == "snippingtool":
-        return [("open", ["spectacle"])]
+        return [("open", pick(["wildos-screenshot"], ["spectacle"]))]
     if name == "logoff":
+        if WILDOS:  # Plasma 6
+            return [("run", ["busctl", "--user", "call", "org.kde.Shutdown", "/Shutdown", "org.kde.Shutdown", "logout"])]
         return [("run", ["qdbus", "org.kde.ksmserver", "/KSMServer", "logout", "0", "0", "0"])]
     if name == "rundll32":
         if "lockworkstation" in " ".join(low):

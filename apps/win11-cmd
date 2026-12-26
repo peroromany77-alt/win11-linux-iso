@@ -24,6 +24,12 @@ import time
 sys.path.insert(0, "/usr/share/win11")
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import win11translate  # noqa: E402
+from win11translate import OS_NAME, pick  # noqa: E402
+
+
+def exe_runner():
+    """Who opens Windows programs: ours (Wine), or Wild OS's wild-run."""
+    return pick(["wild-run"], ["/usr/libexec/win11-run-exe"])
 
 HOME = os.path.expanduser("~")
 USER = getpass.getuser()
@@ -391,7 +397,7 @@ def c_cls(args):
 
 
 def c_ver(args):
-    name = "Win11 Linux"
+    name = OS_NAME
     try:
         with open("/etc/os-release") as f:
             for line in f:
@@ -517,7 +523,7 @@ def c_systeminfo(args):
 
     with open("/proc/uptime") as f:
         boot = time.time() - float(f.read().split()[0])
-    rows = [("Host Name", socket.gethostname().upper()), ("OS Name", "Win11 Linux 24.04"),
+    rows = [("Host Name", socket.gethostname().upper()), ("OS Name", OS_NAME if win11translate.WILDOS else "Win11 Linux 24.04"),
             ("Kernel Version", platform.release()), ("System Manufacturer", dmi("sys_vendor")),
             ("System Model", dmi("product_name")), ("Processor", first("/proc/cpuinfo", "model name")),
             ("BIOS Version", dmi("bios_version")),
@@ -544,7 +550,7 @@ def c_shutdown(args):
     if "/s" in low:
         return external(["shutdown", "-h", delay])
     if "/l" in low:
-        return external(["qdbus", "org.kde.ksmserver", "/KSMServer", "logout", "0", "0", "0"])
+        return run_plan(win11translate.translate("logoff", []))
     print("Usage: shutdown /s (turn off) | /r (restart) | /l (sign out) | /t seconds | /a (cancel)")
     return 1
 
@@ -571,14 +577,15 @@ def c_start(args):
     what = args[0]
     alias = {"cmd": ["/usr/libexec/win11-terminal", "cmd", os.getcwd()],
              "powershell": ["/usr/libexec/win11-terminal", "powershell", os.getcwd()],
-             "taskmgr": ["win11-taskmgr"], "explorer": ["win11-explorer"], "notepad": ["kate"],
-             "control": ["systemsettings5"]}.get(what.lower().replace(".exe", ""))
+             "taskmgr": pick(["wildos-taskmanager"], ["win11-taskmgr"]),
+             "explorer": pick(["wildos-files"], ["win11-explorer"]), "notepad": pick(["kate"], ["kwrite"]),
+             "control": pick(["wildos-settings"], ["systemsettings5"])}.get(what.lower().replace(".exe", ""))
     if alias:
         return opener(alias + [to_linux(a) for a in args[1:]])
     if "://" in what or os.path.exists(to_linux(what)):
         target = to_linux(what)
         if target.lower().endswith((".exe", ".msi", ".bat")):
-            return opener(["/usr/libexec/win11-run-exe", target])
+            return opener(exe_runner() + [target])
         return opener(["xdg-open", target])
     if shutil.which(what):
         return opener(args)
@@ -586,15 +593,15 @@ def c_start(args):
 
 
 def c_explorer(args):
-    return opener(["win11-explorer", to_linux(args[0]) if args else os.getcwd()])
+    return opener(pick(["wildos-files"], ["win11-explorer"]) + [to_linux(args[0]) if args else os.getcwd()])
 
 
 def c_notepad(args):
-    return opener(["kate"] + [to_linux(a) for a in args])
+    return opener(pick(["kate"], ["kwrite"]) + [to_linux(a) for a in args])
 
 
 def c_taskmgr(args):
-    return opener(["win11-taskmgr"])
+    return opener(pick(["wildos-taskmanager"], ["win11-taskmgr"]))
 
 
 def c_where(args):
@@ -651,7 +658,7 @@ def c_hostname(args):
 
 
 def c_cipher(args):
-    raise CmdError("This command is not available on Win11 Linux.")
+    raise CmdError("This command is not available on %s." % OS_NAME)
 
 
 # ---- translated commands ----------------------------------------------------
@@ -930,7 +937,7 @@ def run_pipeline(toks, line_after_echo):
             else:
                 cmd = [ALIASES.get(low, name if shutil.which(name) or "/" in name else low)] + linux_args(args)
                 if cmd[0].lower().endswith((".exe", ".msi", ".bat")) and os.path.exists(to_linux(cmd[0])):
-                    cmd = ["/usr/libexec/win11-run-exe", to_linux(cmd[0])] + cmd[1:]
+                    cmd = exe_runner() + [to_linux(cmd[0])] + cmd[1:]
                 elif "\\" in cmd[0] or cmd[0].lower().startswith("c:"):
                     cmd[0] = to_linux(cmd[0])
                 if not last:
@@ -1022,7 +1029,7 @@ def main():
     except OSError:
         pass
     c_ver([])
-    print("(c) Win11 Linux. Type HELP to see the commands.\n")
+    print("(c) %s. Type HELP to see the commands.\n" % OS_NAME)
     while True:
         try:
             line = input("%s>" % to_windows(os.getcwd()))

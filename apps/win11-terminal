@@ -3,6 +3,14 @@
 dir="${2:-$HOME}"
 [ -d "$dir" ] || dir="$HOME"
 cd "$dir" || cd /
+if command -v wildos-terminal >/dev/null; then   # Wild OS (win11-extras package)
+  case "$1" in
+    powershell|ps)
+      command -v pwsh >/dev/null && exec wildos-terminal --workdir "$dir" -e pwsh -NoLogo
+      exec wildos-terminal --workdir "$dir" -e sh -c 'echo "PowerShell is not installed."; exec bash' ;;
+    *) exec wildos-terminal --workdir "$dir" -e /usr/libexec/win11-cmd ;;
+  esac
+fi
 case "$1" in
   powershell|ps) exec konsole --profile Win11PS --workdir "$dir" -p tabtitle="Windows PowerShell" -e pwsh -NoLogo ;;
   *) exec konsole --workdir "$dir" -p tabtitle="Command Prompt" -e /usr/libexec/win11-cmd ;;

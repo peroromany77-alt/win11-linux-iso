@@ -33,13 +33,22 @@ def gui_env():
     return env
 
 
+def terminal(args, hold=False, title=None, cwd=None, profile=()):
+    """Open a terminal window running args: Wild OS Terminal there, Konsole here."""
+    if shutil.which("wildos-terminal"):
+        if hold:
+            args = ["bash", "-c", '"$@"; echo; read -r -p "Press Enter to close" _', "bash"] + args
+        return ["wildos-terminal"] + (["--workdir", cwd] if cwd else []) + ["-e"] + args
+    return (["konsole"] + (["--hold"] if hold else []) + list(profile) + (["--workdir", cwd] if cwd else []) +
+            (["-p", "tabtitle=" + title] if title else []) + ["-e"] + args)
+
+
 def command(args):
     if args[0] == "--terminal":
         title, shell = TERMINALS[args[1]]
         profile = ["--profile", "Win11PS"] if args[1] == "powershell" else []
-        return ["konsole"] + profile + ["--workdir", os.getcwd(), "-p", "tabtitle=" + title, "-e",
-                "pkexec", "env", "TERM=xterm-256color", "POWERSHELL_TELEMETRY_OPTOUT=1",
-                "POWERSHELL_UPDATECHECK=Off", shell]
+        return terminal(["pkexec", "env", "TERM=xterm-256color", "POWERSHELL_TELEMETRY_OPTOUT=1",
+                         "POWERSHELL_UPDATECHECK=Off", shell], title=title, cwd=os.getcwd(), profile=profile)
     target = args[0]
     path = target if os.path.exists(target) else shutil.which(target)
     if not path:
@@ -51,12 +60,12 @@ def command(args):
         return ["pkexec"] + gui_env() + [prog] + parts[1:]
     low = path.lower()
     if low.endswith((".sh", ".run")):
-        return ["konsole", "--hold", "-e", "pkexec", "bash", path] + args[1:]
+        return terminal(["pkexec", "bash", path] + args[1:], hold=True)
     if low.endswith(".py") and not os.access(path, os.X_OK):
-        return ["konsole", "--hold", "-e", "pkexec", "python3", path] + args[1:]
+        return terminal(["pkexec", "python3", path] + args[1:], hold=True)
     if low.endswith((".exe", ".msi", ".bat")):
         # Windows programs are already "administrator" inside Wine; never run Wine as root.
-        return ["/usr/libexec/win11-run-exe", path]
+        return [shutil.which("wild-run") or "/usr/libexec/win11-run-exe", path]
     return ["pkexec"] + gui_env() + [path] + args[1:]
 
 
