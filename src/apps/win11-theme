@@ -1,0 +1,38 @@
+#!/bin/sh
+# Switch the whole desktop between Windows 11 light and dark mode.
+# Usage: win11-theme light|dark
+case "$1" in
+  light) C=Win11OSLight; T=Win11OS-light; I=Win11 ;;
+  dark)  C=Win11OSDark;  T=Win11OS-dark;  I=Win11-dark ;;
+  *) echo "usage: win11-theme light|dark" >&2; exit 2 ;;
+esac
+
+plasma-apply-colorscheme "$C" >/dev/null 2>&1
+kwriteconfig6 --file kdeglobals --group General --key ColorScheme "$C"
+kwriteconfig6 --file kdeglobals --group Icons --key Theme "$I"
+kwriteconfig6 --file kdeglobals --group KDE --key LookAndFeelPackage "com.github.yeyushengfan258.$T"
+kwriteconfig6 --file plasmarc --group Theme --key name "$T"
+plasma-apply-desktoptheme "$T" >/dev/null 2>&1
+kwriteconfig6 --file kwinrc --group org.kde.kdecoration2 --key library org.kde.kwin.aurorae
+kwriteconfig6 --file kwinrc --group org.kde.kdecoration2 --key theme "__aurorae__svg__$T"
+mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/Kvantum"
+printf '[General]\ntheme=%s\n' "$T" > "${XDG_CONFIG_HOME:-$HOME/.config}/Kvantum/kvantum.kvconfig"
+
+# the wallpaper follows the mode unless the user picked their own picture
+cur=$(grep -h '^Image=' "${XDG_CONFIG_HOME:-$HOME/.config}/plasma-org.kde.plasma.desktop-appletsrc" 2>/dev/null | head -n 1)
+case "$cur" in
+  ""|*Win11OS-light*|*Win11OS-dark*) plasma-apply-wallpaperimage "/usr/share/wallpapers/$T" >/dev/null 2>&1 ;;
+esac
+
+# tell running programs
+dbus-send --session --type=signal /KGlobalSettings org.kde.KGlobalSettings.notifyChange int32:0 int32:0 2>/dev/null
+dbus-send --session --type=signal /KIconLoader org.kde.KIconLoader.iconChanged int32:0 2>/dev/null
+qdbus6 org.kde.KWin /KWin reconfigure >/dev/null 2>&1
+# the taskbar and Start menu only pick up new colours when the desktop shell reloads
+if systemctl --user is-active --quiet plasma-plasmashell.service 2>/dev/null; then
+  systemctl --user restart plasma-plasmashell.service
+elif pgrep -u "$(id -u)" -x plasmashell >/dev/null; then
+  pkill -u "$(id -u)" -x plasmashell; sleep 2
+  setsid plasmashell >/dev/null 2>&1 &
+fi
+exit 0

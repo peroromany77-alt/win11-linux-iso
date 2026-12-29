@@ -1,0 +1,22 @@
+#!/usr/bin/python3 -I
+# The store lists two programs that need the rest of Raye Linux (its account
+# service, its Wine). Take them off the list; runs again after every package
+# change, because an updated store brings its own list back.
+import json
+import os
+
+PATH = "/usr/share/raye-store/extras.json"
+HIDE = {"raye-community", "raye-dotnet-desktop"}
+
+try:
+    with open(PATH, encoding="utf-8") as f:
+        data = json.load(f)
+    apps = [a for a in data["apps"] if a.get("apt") not in HIDE]
+except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    raise SystemExit(0)
+if len(apps) != len(data["apps"]):
+    data["apps"] = apps
+    with open(PATH + ".new", "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1, ensure_ascii=False)
+    os.chmod(PATH + ".new", 0o644)
+    os.replace(PATH + ".new", PATH)

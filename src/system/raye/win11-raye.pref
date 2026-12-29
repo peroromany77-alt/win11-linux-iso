@@ -1,0 +1,9 @@
+# Only these may come from the Raye repository. Its kernel, its Plasma and the
+# rest of its system are never installed, so an update cannot replace ours.
+Package: *
+Pin: release o=Raye
+Pin-Priority: -1
+
+Package: raye-archive-keyring raye-update raye-store raye-style raye-taskmanager raye-clock raye-calendar raye-settings raye-files libraye-archive0 raye-archive raye-controlpanel raye-regedit raye-graphics raye-scan raye-shell raye-cursor-theme raye-sound-theme raye-app-identity xdg-desktop-portal-raye raye-wine raye-wine-i386 raye-wine-mono raye-wine-gecko raye-wine-gecko-i386 raye-wine-extras
+Pin: release o=Raye
+Pin-Priority: 500

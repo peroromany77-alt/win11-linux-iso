@@ -1,0 +1,638 @@
+#!/usr/bin/env python3
+"""Settings app laid out like Windows 11 Settings.
+
+Simple things (light/dark, wallpaper, taskbar position, Wi-Fi, volume) happen on the page;
+everything else opens the matching KDE settings module.
+"""
+import getpass
+import glob
+import json
+import os
+import platform
+import re
+import shutil
+import socket
+import subprocess
+import sys
+
+sys.path.insert(0, "/usr/share/win11")
+sys.path.insert(1, os.path.dirname(os.path.realpath(__file__)))
+import psutil  # noqa: E402
+import win11ui  # noqa: E402
+from PyQt5 import QtCore, QtGui, QtWidgets  # noqa: E402
+
+Qt = QtCore.Qt
+USER = getpass.getuser()
+
+
+def run(cmd, timeout=6):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def kcm(module):
+    return lambda: win11ui.spawn(["kcmshell6", module])
+
+
+def start(*cmd):
+    return lambda: win11ui.spawn(list(cmd))
+
+
+def full_name():
+    try:
+        import pwd
+        return pwd.getpwnam(USER).pw_gecos.split(",")[0] or USER
+    except (KeyError, ImportError):
+        return USER
+
+
+def round_picture(size):
+    """Account picture, or the first letter of the name."""
+    pm = QtGui.QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QtGui.QPainter(pm)
+    p.setRenderHint(p.Antialiasing)
+    path = QtGui.QPainterPath()
+    path.addEllipse(0, 0, size, size)
+    p.setClipPath(path)
+    face = os.path.expanduser("~/.face")
+    src = QtGui.QPixmap(face) if os.path.exists(face) else QtGui.QPixmap()
+    if not src.isNull():
+        p.drawPixmap(0, 0, src.scaled(size, size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
+    else:
+        p.fillRect(0, 0, size, size, QtGui.QColor("#0067c0"))
+        p.setPen(Qt.white)
+        f = p.font()
+        f.setPixelSize(size // 2)
+        p.setFont(f)
+        p.drawText(pm.rect(), Qt.AlignCenter, full_name()[:1].upper())
+    p.end()
+    return pm
+
+
+class Card(QtWidgets.QFrame):
+    """One settings row: icon, title, description, and either a control or a chevron."""
+
+    def __init__(self, icon, title, sub="", action=None, control=None):
+        super().__init__()
+        self.setObjectName("card")
+        self.action = action
+        self.text = (title + " " + sub).lower()
+        self.title = title
+        self.setMinimumHeight(62)
+        h = QtWidgets.QHBoxLayout(self)
+        h.setContentsMargins(16, 8, 16, 8)
+        h.setSpacing(16)
+        pic = QtWidgets.QLabel()
+        pic.setFixedSize(24, 24)
+        pic.setPixmap(win11ui.color_icon(*icon.split("|")).pixmap(24, 24))
+        h.addWidget(pic)
+        v = QtWidgets.QVBoxLayout()
+        v.setSpacing(1)
+        v.addStretch(1)
+        v.addWidget(QtWidgets.QLabel(title))
+        if sub:
+            s = QtWidgets.QLabel(sub)
+            s.setProperty("sub", True)
+            s.setWordWrap(True)
+            v.addWidget(s)
+        v.addStretch(1)
+        h.addLayout(v, 1)
+        if control is not None:
+            h.addWidget(control)
+        if action is not None:
+            chev = QtWidgets.QLabel("\u203a")
+            chev.setStyleSheet("font-size: 17pt")
+            h.addWidget(chev)
+            self.setCursor(Qt.PointingHandCursor)
+            self.setFocusPolicy(Qt.TabFocus)
+
+    def mouseReleaseEvent(self, e):
+        if self.action and e.button() == Qt.LeftButton and self.rect().contains(e.pos()):
+            self.action()
+
+    def keyPressEvent(self, e):
+        if self.action and e.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self.action()
+        else:
+            super().keyPressEvent(e)
+
+
+class Toggle(QtWidgets.QAbstractButton):
+    def __init__(self, on=False):
+        super().__init__()
+        self.setCheckable(True)
+        self.setChecked(on)
+        self.setFixedSize(42, 22)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def paintEvent(self, _):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(p.Antialiasing)
+        on = self.isChecked()
+        p.setBrush(QtGui.QColor(win11ui.C["accent"]) if on else Qt.NoBrush)
+        p.setPen(QtGui.QPen(QtGui.QColor(win11ui.C["accent"] if on else win11ui.C["sub"]), 1))
+        p.drawRoundedRect(QtCore.QRectF(1, 1, 40, 20), 10, 10)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QtGui.QColor(win11ui.C["accenttext"] if on else win11ui.C["sub"]))
+        p.drawEllipse(QtCore.QRectF(24 if on else 5, 5, 12, 12))
+
+
+class ModeTile(QtWidgets.QAbstractButton):
+    """A small preview of the desktop in light or dark mode."""
+
+    def __init__(self, mode, label):
+        super().__init__()
+        self.mode, self.label = mode, label
+        self.setCheckable(True)
+        self.setFixedSize(176, 130)
+        self.setCursor(Qt.PointingHandCursor)
+        name = "Win11OS-%s" % mode
+        files = sorted(glob.glob("/usr/share/wallpapers/%s/contents/images/*" % name))
+        self.wall = QtGui.QPixmap(files[0]) if files else QtGui.QPixmap()
+
+    def paintEvent(self, _):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(p.Antialiasing)
+        p.setRenderHint(p.SmoothPixmapTransform)
+        area = QtCore.QRect(3, 3, 170, 100)
+        clip = QtGui.QPainterPath()
+        clip.addRoundedRect(QtCore.QRectF(area), 6, 6)
+        p.save()
+        p.setClipPath(clip)
+        if self.wall.isNull():
+            p.fillRect(area, QtGui.QColor("#cfe4fa" if self.mode == "light" else "#0b1220"))
+        else:
+            p.drawPixmap(area, self.wall)
+        light = self.mode == "light"
+        p.setPen(Qt.NoPen)
+        p.setBrush(QtGui.QColor("#f3f3f3" if light else "#202020"))
+        p.drawRect(3, 90, 170, 13)
+        p.drawRoundedRect(46, 26, 86, 52, 5, 5)
+        p.setBrush(QtGui.QColor("#005fb8" if light else "#4cc2ff"))
+        p.drawRoundedRect(56, 62, 30, 8, 3, 3)
+        for x in (70, 80, 90, 100):
+            p.drawRoundedRect(x, 93, 7, 7, 2, 2)
+        p.restore()
+        if self.isChecked():
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QtGui.QPen(QtGui.QColor(win11ui.C["accent"]), 3))
+            p.drawRoundedRect(QtCore.QRectF(1.5, 1.5, 173, 103), 8, 8)
+        p.setPen(QtGui.QColor(win11ui.C["text"]))
+        p.drawText(QtCore.QRect(0, 108, 176, 20), Qt.AlignCenter, self.label)
+
+
+class Wallpaper(QtWidgets.QToolButton):
+    def __init__(self, path, pick):
+        super().__init__()
+        pm = QtGui.QImageReader(path)
+        pm.setScaledSize(QtCore.QSize(112, 70))
+        self.setIcon(QtGui.QIcon(QtGui.QPixmap.fromImage(pm.read())))
+        self.setIconSize(QtCore.QSize(112, 70))
+        self.setToolTip(os.path.basename(path))
+        self.clicked.connect(lambda: pick(path))
+
+
+def wallpapers():
+    found = []
+    for pkg in sorted(glob.glob("/usr/share/wallpapers/*")):
+        images = sorted(glob.glob(pkg + "/contents/images/*"))
+        if images:
+            found.append(images[-1])
+    return found[:6]
+
+
+# ---- taskbar alignment ------------------------------------------------------
+PANEL_JS = """
+var list = panels();
+for (var i = 0; i < list.length; i++) {
+    var ws = list[i].widgets();
+    var spacers = [];
+    for (var j = 0; j < ws.length; j++) if (ws[j].type == "org.kde.plasma.panelspacer") spacers.push(ws[j]);
+    if (spacers.length < 3) continue;
+    spacers.sort(function (a, b) { return a.index - b.index; });
+    var fixed = spacers[0], grow = spacers[1];
+    fixed.currentConfigGroup = ["General"]; grow.currentConfigGroup = ["General"];
+    fixed.writeConfig("expanding", false); fixed.writeConfig("length", %(length)d);
+    grow.writeConfig("expanding", %(grow)s); grow.writeConfig("length", 0);
+    fixed.reloadConfig(); grow.reloadConfig();
+}
+"""
+
+
+def taskbar_alignment():
+    path = os.path.expanduser("~/.config/win11-taskbar")
+    try:
+        with open(path) as f:
+            return f.read().strip() or "center"
+    except OSError:
+        return "center"
+
+
+def set_taskbar_alignment(value):
+    with open(os.path.expanduser("~/.config/win11-taskbar"), "w") as f:
+        f.write(value)
+    script = PANEL_JS % ({"length": 200, "grow": "true"} if value == "center" else {"length": 1, "grow": "false"})
+    win11ui.spawn(["qdbus6", "org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.evaluateScript", script])
+
+
+class Window(QtWidgets.QMainWindow):
+    PAGES = [
+        ("System", "computer|preferences-system"),
+        ("Bluetooth & devices", "preferences-system-bluetooth|bluetooth"),
+        ("Network & internet", "preferences-system-network|network-wireless"),
+        ("Personalization", "preferences-desktop-theme|preferences-desktop-wallpaper"),
+        ("Apps", "preferences-desktop-default-applications|applications-all"),
+        ("Accounts", "system-users|preferences-desktop-user"),
+        ("Time & language", "preferences-system-time|preferences-desktop-locale"),
+        ("Accessibility", "preferences-desktop-accessibility"),
+        ("Privacy & security", "preferences-system-privacy|security-high"),
+        ("Windows Update", "system-software-update"),
+    ]
+
+    def __init__(self, page=0):
+        super().__init__()
+        self.setWindowTitle("Settings")
+        self.setWindowIcon(win11ui.color_icon("preferences-system", "systemsettings"))
+        screen = QtWidgets.QApplication.primaryScreen().availableGeometry()
+        self.resize(min(1040, screen.width() - 80), min(680, screen.height() - 60))
+        self.current = page
+        self.build()
+        QtWidgets.QShortcut(QtGui.QKeySequence("Ctrl+F"), self, lambda: self.search.setFocus())
+
+    def build(self):
+        central = QtWidgets.QWidget()
+        self.setCentralWidget(central)
+        h = QtWidgets.QHBoxLayout(central)
+        h.setContentsMargins(8, 8, 0, 0)
+        h.setSpacing(12)
+
+        left = QtWidgets.QVBoxLayout()
+        left.setSpacing(8)
+        who = QtWidgets.QHBoxLayout()
+        who.setSpacing(12)
+        face = QtWidgets.QLabel()
+        face.setPixmap(round_picture(52))
+        who.addWidget(face)
+        names = QtWidgets.QLabel("<b>%s</b><br><span style='color:%s'>Local account</span>"
+                                 % (full_name(), win11ui.C["sub"]))
+        who.addWidget(names, 1)
+        left.addLayout(who)
+        self.search = QtWidgets.QLineEdit()
+        self.search.setPlaceholderText("Find a setting")
+        self.search.setClearButtonEnabled(True)
+        left.addWidget(self.search)
+        self.nav = QtWidgets.QListWidget()
+        self.nav.setIconSize(QtCore.QSize(20, 20))
+        self.nav.setStyleSheet("QListWidget { background: transparent } "
+                               "QListWidget::item { padding: 8px 6px; border-radius: 5px; margin: 1px 0 }")
+        self.nav.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        for name, ic in self.PAGES:
+            self.nav.addItem(QtWidgets.QListWidgetItem(win11ui.color_icon(*ic.split("|")), name))
+        left.addWidget(self.nav, 1)
+        side = QtWidgets.QWidget()
+        side.setLayout(left)
+        left.setContentsMargins(4, 4, 0, 4)
+        side.setFixedWidth(250)
+        h.addWidget(side)
+
+        self.scroll = QtWidgets.QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        h.addWidget(self.scroll, 1)
+
+        self.nav.currentRowChanged.connect(self.show_page)
+        self.search.textChanged.connect(self.find)
+        self.nav.setCurrentRow(self.current)
+
+    # ---- pages --------------------------------------------------------------
+    def new_body(self, title):
+        body = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(body)
+        lay.setContentsMargins(4, 6, 24, 16)
+        lay.setSpacing(4)
+        head = QtWidgets.QLabel(title)
+        head.setStyleSheet("font-size: 21pt; font-weight: 600; padding-bottom: 10px")
+        head.setWordWrap(True)
+        lay.addWidget(head)
+        self.scroll.setWidget(body)
+        return lay
+
+    def show_page(self, row):
+        if row < 0:
+            return
+        self.current = row
+        name = self.PAGES[row][0]
+        lay = self.new_body(name)
+        for w in self.widgets_for(name):
+            lay.addWidget(w)
+        lay.addStretch(1)
+
+    def heading(self, text):
+        lab = QtWidgets.QLabel(text)
+        lab.setStyleSheet("font-weight: 600; padding: 10px 2px 2px 2px")
+        return lab
+
+    def find(self, text):
+        words = text.lower().split()
+        if not words:
+            self.show_page(self.current)
+            return
+        matches = []
+        for name, _ in self.PAGES:
+            for w in self.widgets_for(name):
+                if isinstance(w, Card) and all(x in w.text or x in name.lower() for x in words):
+                    matches.append(w)
+        lay = self.new_body('Results for "%s"' % text)
+        for w in matches[:14]:
+            lay.addWidget(w)
+        if not matches:
+            lay.addWidget(QtWidgets.QLabel("No results"))
+        lay.addStretch(1)
+
+    def widgets_for(self, name):
+        return {
+            "System": self.system,
+            "Bluetooth & devices": self.devices,
+            "Network & internet": self.network,
+            "Personalization": self.personalization,
+            "Apps": self.apps,
+            "Accounts": self.accounts,
+            "Time & language": self.time_language,
+            "Accessibility": self.accessibility,
+            "Privacy & security": self.privacy,
+            "Windows Update": self.update_page,
+        }[name]()
+
+    def system(self):
+        usage = shutil.disk_usage("/")
+        return [
+            Card("preferences-desktop-display|video-display", "Display", "Monitors, resolution, scale",
+                 kcm("kcm_kscreen")),
+            self.sound_card(),
+            Card("preferences-desktop-notification|preferences-system-notifications", "Notifications",
+                 "Alerts from apps and system, do not disturb", kcm("kcm_notifications")),
+            Card("battery|preferences-system-power-management", "Power & battery", "Sleep, screen and battery use",
+                 kcm("kcm_powerdevilprofilesconfig")),
+            Card("drive-harddisk", "Storage",
+                 "%s used of %s" % (win11ui.human(usage.used), win11ui.human(usage.total)),
+                 start("win11-explorer", "--this-pc")),
+            Card("preferences-desktop-virtual", "Multitasking", "Virtual desktops (Win+Tab), snap layouts (Win+Z)",
+                 kcm("kcm_kwin_virtualdesktops")),
+            Card("help-about|dialog-information", "About", "Device specifications and system version", self.about),
+        ]
+
+    def sound_card(self):
+        slider = QtWidgets.QSlider(Qt.Horizontal)
+        slider.setRange(0, 100)
+        slider.setFixedWidth(180)
+        m = re.search(r"(\d+)%", run(["pactl", "get-sink-volume", "@DEFAULT_SINK@"]))
+        if m:
+            slider.setValue(min(100, int(m.group(1))))
+        else:
+            slider.setEnabled(False)
+        slider.valueChanged.connect(lambda v: win11ui.spawn(["pactl", "set-sink-volume", "@DEFAULT_SINK@", "%d%%" % v]))
+        return Card("audio-speakers|preferences-desktop-sound", "Sound", "Volume, output and input devices",
+                    kcm("kcm_pulseaudio"), slider)
+
+    def about(self):
+        def info(title, rows):
+            f = QtWidgets.QFrame()
+            f.setObjectName("card")
+            g = QtWidgets.QGridLayout(f)
+            g.setContentsMargins(18, 14, 18, 14)
+            g.setHorizontalSpacing(30)
+            g.addWidget(self.heading(title), 0, 0, 1, 2)
+            for i, (k, v) in enumerate(rows, 1):
+                a = QtWidgets.QLabel(k)
+                a.setProperty("sub", True)
+                b = QtWidgets.QLabel(v)
+                b.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                b.setWordWrap(True)
+                g.addWidget(a, i, 0, Qt.AlignTop)
+                g.addWidget(b, i, 1)
+            g.setColumnStretch(1, 1)
+            return f
+
+        cpu = platform.processor() or platform.machine()
+        try:
+            with open("/proc/cpuinfo") as fh:
+                for line in fh:
+                    if line.startswith("model name"):
+                        cpu = line.split(":", 1)[1].strip()
+                        break
+        except OSError:
+            pass
+        gpu = [l.split(": ", 1)[1] for l in run(["lspci"]).splitlines()
+               if ("VGA" in l or "3D controller" in l or "Display controller" in l) and ": " in l]
+        base = run(["lsb_release", "-ds"]) or "Ubuntu"
+        lay = self.new_body("System  \u203a  About")
+        lay.addWidget(info("Device specifications", [
+            ("Device name", socket.gethostname()),
+            ("Processor", "%s  (%d cores)" % (cpu, os.cpu_count() or 1)),
+            ("Installed RAM", win11ui.human(psutil.virtual_memory().total)),
+            ("Graphics", "\n".join(gpu) or "Unknown"),
+            ("System type", "64-bit operating system, %s processor" % platform.machine()),
+        ]))
+        lay.addWidget(info("System specifications", [
+            ("Edition", "Win11 Linux"),
+            ("Based on", base),
+            ("Linux kernel", platform.release()),
+            ("Desktop", "KDE Plasma " + (run(["plasmashell", "--version"]).split()[-1:] or ["6"])[0]),
+        ]))
+        lay.addStretch(1)
+
+    def devices(self):
+        return [
+            Card("preferences-system-bluetooth|bluetooth", "Bluetooth", "Add and manage Bluetooth devices",
+                 kcm("kcm_bluetooth")),
+            Card("printer", "Printers & scanners", "Add a printer, print queue", kcm("kcm_printer_manager")),
+            Card("input-mouse|preferences-desktop-mouse", "Mouse", "Buttons, pointer speed, scrolling", kcm("kcm_mouse")),
+            Card("input-touchpad|preferences-desktop-touchpad", "Touchpad", "Taps, gestures, scrolling",
+                 kcm("kcm_touchpad")),
+            Card("input-keyboard|preferences-desktop-keyboard", "Keyboard", "Layouts and key repeat",
+                 kcm("kcm_keyboard")),
+            Card("drive-removable-media-usb|media-removable", "AutoPlay & USB",
+                 "What happens when you plug in a drive", kcm("kcm_device_automounter")),
+        ]
+
+    def network(self):
+        state = run(["nmcli", "-t", "-f", "STATE", "general"])
+        active = run(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", "--active"])
+        names = [l.rsplit(":", 1)[0] for l in active.splitlines() if not l.endswith(":loopback")]
+        status = Card("network-wired|network-wireless",
+                      ("Connected: " + ", ".join(names)) if state.startswith("connected") and names else "Not connected",
+                      "You're connected to the internet" if state == "connected" else "No internet access detected")
+        wifi = Toggle(run(["nmcli", "radio", "wifi"]) == "enabled")
+        wifi.toggled.connect(lambda on: win11ui.spawn(["nmcli", "radio", "wifi", "on" if on else "off"]))
+        flight = Toggle(run(["nmcli", "radio", "all"]).count("enabled") == 0 and bool(state))
+        flight.toggled.connect(lambda on: win11ui.spawn(["nmcli", "radio", "all", "off" if on else "on"]))
+        return [
+            status,
+            Card("network-wireless", "Wi-Fi", "Connect to a wireless network", kcm("kcm_networkmanagement"), wifi),
+            Card("network-wired", "Ethernet & VPN", "Saved connections, IP and DNS settings",
+                 kcm("kcm_networkmanagement")),
+            Card("network-flightmode-on|airplane-mode", "Airplane mode", "Turn off all wireless radios", None, flight),
+            Card("preferences-system-network-proxy|preferences-system-network", "Proxy",
+                 "Proxy server for web traffic", kcm("kcm_proxy")),
+        ]
+
+    def personalization(self):
+        modes = QtWidgets.QFrame()
+        modes.setObjectName("card")
+        v = QtWidgets.QVBoxLayout(modes)
+        v.setContentsMargins(16, 12, 16, 12)
+        v.addWidget(QtWidgets.QLabel("Choose your mode"))
+        row = QtWidgets.QHBoxLayout()
+        dark = win11ui.is_dark()
+        for mode, label in (("light", "Windows (light)"), ("dark", "Windows (dark)")):
+            t = ModeTile(mode, label)
+            t.setChecked((mode == "dark") == dark)
+            t.clicked.connect(lambda _=False, m=mode: self.set_mode(m))
+            row.addWidget(t)
+        row.addStretch(1)
+        v.addLayout(row)
+
+        back = QtWidgets.QFrame()
+        back.setObjectName("card")
+        v = QtWidgets.QVBoxLayout(back)
+        v.setContentsMargins(16, 12, 16, 12)
+        v.addWidget(QtWidgets.QLabel("Background"))
+        row = QtWidgets.QHBoxLayout()
+        for path in wallpapers():
+            row.addWidget(Wallpaper(path, self.set_wallpaper))
+        browse = QtWidgets.QPushButton("Browse photos")
+        browse.clicked.connect(self.browse_wallpaper)
+        row.addStretch(1)
+        row.addWidget(browse)
+        v.addLayout(row)
+
+        align = QtWidgets.QComboBox()
+        align.addItems(["Center", "Left"])
+        align.setCurrentIndex(1 if taskbar_alignment() == "left" else 0)
+        align.currentIndexChanged.connect(lambda i: set_taskbar_alignment("left" if i else "center"))
+        return [
+            modes, back,
+            Card("preferences-desktop-theme", "Taskbar alignment", "Where Start and your apps sit", None, align),
+            Card("preferences-desktop-color", "Colors", "Accent and window colors", kcm("kcm_colors")),
+            Card("preferences-desktop-icons", "Icons", "Icon style", kcm("kcm_icons")),
+            Card("preferences-desktop-cursors", "Mouse pointer", "Pointer style and size", kcm("kcm_cursortheme")),
+            Card("preferences-desktop-screensaver|system-lock-screen", "Lock screen", "Lock timing and picture",
+                 kcm("kcm_screenlocker")),
+        ]
+
+    def set_mode(self, mode):
+        subprocess.run(["win11-theme", mode], timeout=60, check=False)
+        win11ui.apply(QtWidgets.QApplication.instance())
+        QtCore.QTimer.singleShot(0, self.build)
+
+    def set_wallpaper(self, path):
+        win11ui.spawn(["plasma-apply-wallpaperimage", path])
+
+    def browse_wallpaper(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Choose a picture", os.path.expanduser("~/Pictures"), "Pictures (*.png *.jpg *.jpeg *.webp *.bmp)")
+        if path:
+            self.set_wallpaper(path)
+
+    def apps(self):
+        return [
+            Card("org.raye.store|system-software-install", "Get apps", "Install apps from the Store",
+                 start("raye-store")),
+            Card("applications-all|preferences-desktop-default-applications", "Installed apps",
+                 "See and remove your apps", start("raye-store")),
+            Card("preferences-desktop-default-applications", "Default apps",
+                 "Browser, mail, video player and more", kcm("kcm_componentchooser")),
+            Card("preferences-desktop-filetype-association|preferences-system", "File types",
+                 "Which app opens each kind of file", kcm("kcm_filetypes")),
+            Card("system-run|preferences-desktop-launch-feedback", "Startup", "Apps that start when you sign in",
+                 kcm("kcm_autostart")),
+            Card("wine|system-run", "Windows programs", "Settings for running .exe programs (Wine)",
+                 start("winecfg")),
+        ]
+
+    def accounts(self):
+        return [
+            Card("system-users|preferences-desktop-user", "Your info", "Name, picture and password", kcm("kcm_users")),
+            Card("dialog-password|preferences-desktop-user-password", "Sign-in options",
+                 "Change password, add accounts", kcm("kcm_users")),
+        ]
+
+    def time_language(self):
+        return [
+            Card("preferences-system-time", "Date & time", "Time zone and automatic time", kcm("kcm_clock")),
+            Card("preferences-desktop-locale", "Language & region", "Display language and formats",
+                 kcm("kcm_regionandlang")),
+            Card("input-keyboard|preferences-desktop-keyboard", "Typing",
+                 "Keyboard languages (Alt+Shift switches between them)", kcm("kcm_keyboard")),
+            Card("preferences-desktop-font", "Fonts", "Text font and size", kcm("kcm_fonts")),
+        ]
+
+    def accessibility(self):
+        slider = QtWidgets.QSlider(Qt.Horizontal)
+        slider.setRange(0, 8)
+        slider.setFixedWidth(180)
+        current = run(["kreadconfig6", "--group", "KDE", "--key", "AnimationDurationFactor"]) or "1.25"
+        try:
+            slider.setValue(int(round(float(current) * 4)))
+        except ValueError:
+            slider.setValue(5)
+        slider.sliderReleased.connect(lambda: win11ui.spawn(
+            ["sh", "-c", "kwriteconfig6 --group KDE --key AnimationDurationFactor %s; "
+                         "qdbus6 org.kde.KWin /KWin reconfigure" % (slider.value() / 4)]))
+        return [
+            Card("preferences-desktop-font", "Text size", "Make text bigger", kcm("kcm_fonts")),
+            Card("preferences-desktop-effects|preferences-system", "Animation effects",
+                 "Left is faster, right is slower", None, slider),
+            Card("preferences-desktop-accessibility", "Accessibility options",
+                 "Sticky keys, slow keys, bell", kcm("kcm_access")),
+            Card("preferences-desktop-cursors", "Mouse pointer size", "", kcm("kcm_cursortheme")),
+            Card("zoom-in|preferences-system", "Magnifier and desktop effects", "Zoom with Win and +/-",
+                 kcm("kcm_kwin_effects")),
+        ]
+
+    def privacy(self):
+        return [
+            Card("security-high|preferences-system-privacy", "Device security", "Firmware and secure boot status",
+                 kcm("kcm_firmware_security")),
+            Card("system-lock-screen", "Screen lock", "Ask for the password after being away",
+                 kcm("kcm_screenlocker")),
+            Card("document-open-recent", "Activity history", "Which recent files are remembered",
+                 kcm("kcm_recentFiles")),
+            Card("edit-find|preferences-desktop-search", "Search permissions", "What Start search looks in",
+                 kcm("kcm_plasmasearch")),
+            Card("folder-saved-search|system-search", "Search indexing", "Index files for faster search",
+                 kcm("kcm_baloofile")),
+        ]
+
+    def update_page(self):
+        button = QtWidgets.QPushButton("Check for updates")
+        button.setObjectName("accent")
+        button.clicked.connect(start("win11-update"))
+        return [
+            Card("system-software-update", "Windows Update", "Updates for the system, apps and drivers", None, button),
+            Card("org.raye.store|system-software-install", "App updates", "Update apps in the Store",
+                 start("raye-store")),
+            Card("preferences-system", "Control Panel", "All advanced settings in one place",
+                 start("systemsettings")),
+        ]
+
+
+def main():
+    a = win11ui.app(sys.argv, "Settings", "win11-settings")
+    page = 0
+    args = [x for x in sys.argv[1:] if x != "--page"]
+    if args:
+        wanted = args[0].lstrip("-").lower()
+        for i, (name, _) in enumerate(Window.PAGES):
+            if name.lower().startswith(wanted):
+                page = i
+    w = Window(page)
+    w.show()
+    sys.exit(a.exec_())
+
+
+if __name__ == "__main__":
+    main()

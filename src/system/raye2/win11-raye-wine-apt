@@ -1,0 +1,10 @@
+#!/bin/sh
+# run as root through pkexec; takes only "install" or "remove"
+set -e
+export DEBIAN_FRONTEND=noninteractive
+PKGS="raye-wine raye-wine-i386 raye-wine-mono raye-wine-gecko raye-wine-gecko-i386 raye-wine-extras"
+case "$1" in
+  install) apt-get update && apt-get install -y --no-install-recommends $PKGS ;;
+  remove) apt-get remove -y $PKGS raye-windows-ui ;;
+  *) echo "usage: $0 install|remove" >&2; exit 2 ;;
+esac

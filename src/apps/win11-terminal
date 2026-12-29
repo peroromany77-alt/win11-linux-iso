@@ -1,0 +1,9 @@
+#!/bin/sh
+# win11-terminal [cmd|powershell] [folder]
+dir="${2:-$HOME}"
+[ -d "$dir" ] || dir="$HOME"
+cd "$dir" || cd /
+case "$1" in
+  powershell|ps) exec konsole --profile Win11PS --workdir "$dir" -p tabtitle="Windows PowerShell" -e pwsh -NoLogo ;;
+  *) exec konsole --workdir "$dir" -p tabtitle="Command Prompt" -e /usr/libexec/win11-cmd ;;
+esac

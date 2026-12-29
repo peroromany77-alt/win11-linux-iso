@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Snap layouts (Win + Z), like Windows 11. Needs wmctrl, xdotool and xprop (X11)."""
+import os
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, "/usr/share/win11")
+sys.path.insert(1, os.path.dirname(os.path.realpath(__file__)))
+import win11ui  # noqa: E402
+from PyQt5 import QtCore, QtGui, QtWidgets  # noqa: E402
+
+Qt = QtCore.Qt
+
+# zones as fractions of the work area: x, y, width, height
+LAYOUTS = [
+    [(0, 0, .5, 1), (.5, 0, .5, 1)],
+    [(0, 0, 2 / 3, 1), (2 / 3, 0, 1 / 3, 1)],
+    [(0, 0, 1 / 3, 1), (1 / 3, 0, 1 / 3, 1), (2 / 3, 0, 1 / 3, 1)],
+    [(0, 0, .5, 1), (.5, 0, .5, .5), (.5, .5, .5, .5)],
+    [(0, 0, .5, .5), (.5, 0, .5, .5), (0, .5, .5, .5), (.5, .5, .5, .5)],
+    [(0, 0, .25, 1), (.25, 0, .5, 1), (.75, 0, .25, 1)],
+]
+
+
+def run(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def active_window():
+    out = run("xdotool", "getactivewindow").strip()
+    return int(out) if out.isdigit() else 0
+
+
+def windows(exclude):
+    """[(id, title)] of normal windows on the current desktop."""
+    desk = run("xdotool", "get_desktop").strip()
+    found = []
+    # no -x here: window classes such as "File Explorer" contain spaces and would shift the columns
+    for line in run("wmctrl", "-lp").splitlines():
+        f = line.split(None, 4)
+        if len(f) < 5 or f[1] != desk or f[4] in ("Snap Layouts", "win11-island"):
+            continue
+        wid = int(f[0], 16)
+        if wid not in exclude:
+            found.append((wid, f[4]))
+    return found
+
+
+def work_area():
+    screen = QtWidgets.QApplication.screenAt(QtGui.QCursor.pos()) or QtWidgets.QApplication.primaryScreen()
+    return screen.availableGeometry()
+
+
+def place(wid, zone, area):
+    hx = "0x%08x" % wid
+    run("wmctrl", "-i", "-r", hx, "-b", "remove,maximized_vert,maximized_horz")
+    run("wmctrl", "-i", "-r", hx, "-b", "remove,fullscreen")
+    ext = re.findall(r"\d+", run("xprop", "-id", str(wid), "_NET_FRAME_EXTENTS").partition("=")[2])
+    left, right, top, bottom = (int(v) for v in ext) if len(ext) == 4 else (0, 0, 0, 0)
+    x, y, w, h = zone
+    x0 = area.x() + round(area.width() * x)
+    y0 = area.y() + round(area.height() * y)
+    x1 = area.x() + round(area.width() * (x + w))
+    y1 = area.y() + round(area.height() * (y + h))
+    # gravity 10 (static): the position is that of the window's content, so leave room for the title bar
+    run("wmctrl", "-i", "-r", hx, "-e",
+        "10,%d,%d,%d,%d" % (x0 + left, y0 + top, x1 - x0 - left - right, y1 - y0 - top - bottom))
+    run("wmctrl", "-i", "-a", hx)
+
+
+class Zone(QtWidgets.QPushButton):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setStyleSheet("QPushButton { background: #4a4a4a; border: 1px solid #6a6a6a; border-radius: 3px; min-width: 0; }"
+                           "QPushButton:hover, QPushButton:focus { background: #4cc2ff; }")
+
+
+class Popup(QtWidgets.QWidget):
+    def __init__(self):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setWindowTitle("Snap Layouts")
+        self.setAttribute(Qt.WA_TranslucentBackground)
+
+    def paintEvent(self, _):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(p.Antialiasing)
+        p.setPen(QtGui.QColor("#4a4a4a"))
+        p.setBrush(QtGui.QColor(36, 36, 36, 245))
+        p.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 10, 10)
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            QtWidgets.QApplication.quit()
+
+    def appear(self, x, y):
+        self.move(x, y)
+        self.shown = QtCore.QElapsedTimer()
+        self.shown.start()
+        self.setWindowOpacity(0)
+        self.show()
+        self.activateWindow()
+        self.anim = QtCore.QPropertyAnimation(self, b"windowOpacity")
+        self.anim.setDuration(140)
+        self.anim.setEndValue(1.0)
+        self.anim.start()
+
+    def changeEvent(self, e):
+        if e.type() == QtCore.QEvent.ActivationChange and self.isVisible() and not self.isActiveWindow():
+            QtCore.QTimer.singleShot(250, self.check_focus)
+        super().changeEvent(e)
+
+    def check_focus(self):
+        if self.isVisible() and QtWidgets.QApplication.activeWindow() is None:
+            if self.shown.elapsed() < 2500:  # the window just snapped can take focus late
+                self.activateWindow()
+            else:
+                QtWidgets.QApplication.quit()
+
+
+class Chooser(Popup):
+    def __init__(self, target):
+        super().__init__()
+        self.target = target
+        grid = QtWidgets.QGridLayout(self)
+        grid.setContentsMargins(14, 14, 14, 14)
+        grid.setSpacing(12)
+        tw, th = 132, 82
+        for n, layout in enumerate(LAYOUTS):
+            box = QtWidgets.QWidget()
+            box.setFixedSize(tw, th)
+            box.setStyleSheet("background: transparent")
+            for z, (x, y, w, h) in enumerate(layout):
+                b = Zone(box)
+                b.setGeometry(round(x * tw) + 1, round(y * th) + 1, round(w * tw) - 3, round(h * th) - 3)
+                b.clicked.connect(lambda _=False, a=n, c=z: self.choose(a, c))
+            grid.addWidget(box, n // 3, n % 3)
+
+    def choose(self, n, z):
+        area = work_area()
+        self.hide()
+        place(self.target, LAYOUTS[n][z], area)
+        rest = [zone for i, zone in enumerate(LAYOUTS[n]) if i != z]
+        self.assist = None
+        QtCore.QTimer.singleShot(200, lambda: self.next_zone(rest, {self.target}, area))
+
+    def next_zone(self, rest, used, area):
+        others = windows(used)
+        if not rest or not others:
+            QtWidgets.QApplication.quit()
+            return
+        self.assist = Assist(self, rest, used, area, others)
+
+
+class Assist(Popup):
+    """After the first snap, offer the other open windows for the empty zones."""
+
+    def __init__(self, chooser, rest, used, area, others):
+        super().__init__()
+        x, y, w, h = rest[0]
+        width = max(280, int(area.width() * w) - 80)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(12, 12, 12, 12)
+        title = QtWidgets.QLabel("Choose a window for this space  (Esc to skip)")
+        title.setStyleSheet("background: transparent")
+        lay.addWidget(title)
+        lst = QtWidgets.QListWidget()
+        for wid, name in others:
+            item = QtWidgets.QListWidgetItem(name)
+            item.setData(Qt.UserRole, wid)
+            lst.addItem(item)
+        lay.addWidget(lst)
+        lst.setCurrentRow(0)
+
+        def pick(item):
+            wid = item.data(Qt.UserRole)
+            self.hide()
+            place(wid, rest[0], area)
+            QtCore.QTimer.singleShot(200, lambda: chooser.next_zone(rest[1:], used | {wid}, area))
+
+        lst.itemClicked.connect(pick)
+        lst.itemActivated.connect(pick)
+        height = min(int(area.height() * h) - 80, 80 + 32 * len(others))
+        self.resize(width, max(140, height))
+        self.appear(area.x() + int(area.width() * (x + w / 2)) - width // 2,
+                    area.y() + int(area.height() * (y + h / 2)) - self.height() // 2)
+        lst.setFocus()
+
+
+def main():
+    app = win11ui.app(sys.argv, "Snap Layouts", "win11-snap")
+    app.setQuitOnLastWindowClosed(False)
+    target = active_window()
+    if not target or target not in [w for w, _ in windows(set())]:
+        others = windows(set())
+        if not others:
+            return 0
+        target = others[-1][0]
+    lock = QtCore.QLockFile(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "win11-snap.lock"))
+    if not lock.tryLock(100):
+        return 0
+    c = Chooser(target)
+    c.adjustSize()
+    area = work_area()
+    c.appear(area.x() + (area.width() - c.width()) // 2, area.y() + 24)
+    return app.exec_()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

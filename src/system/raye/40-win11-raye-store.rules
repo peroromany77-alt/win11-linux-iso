@@ -1,0 +1,10 @@
+// Comes before Raye Store's own 51-raye-store.rules, which would let an
+// administrator's session install any package without a password. Installing
+// or removing system software always asks for it here.
+polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.packagekit.package-install" ||
+        action.id == "org.freedesktop.packagekit.package-remove" ||
+        action.id == "org.raye.store.extra")
+        return polkit.Result.AUTH_ADMIN_KEEP;
+    return polkit.Result.NOT_HANDLED;
+});

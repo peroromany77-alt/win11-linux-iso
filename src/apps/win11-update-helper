@@ -1,0 +1,27 @@
+#!/bin/sh
+# Run through pkexec by win11-update. Accepts only the fixed actions below.
+set -e
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export DEBIAN_FRONTEND=noninteractive
+case "$1" in
+  check)
+    exec apt-get update
+    ;;
+  upgrade)
+    exec apt-get -y --with-new-pkgs -o DPkg::Lock::Timeout=120 \
+      -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade
+    ;;
+  drivers)
+    apt-get update
+    exec ubuntu-drivers install
+    ;;
+  auto-on|auto-off)
+    v=1; [ "$1" = auto-off ] && v=0
+    printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "%s";\n' "$v" \
+      > /etc/apt/apt.conf.d/20auto-upgrades
+    ;;
+  *)
+    echo "usage: $0 check|upgrade|drivers|auto-on|auto-off" >&2
+    exit 2
+    ;;
+esac

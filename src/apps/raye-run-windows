@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""The Windows program runner Raye Store calls, built on Wine.
+
+Raye Linux ships its own runner, which is not part of the Store's source.
+This one gives the Store what it asks for, with each program in its own
+Wine prefix under ~/.local/share/raye/windows/<space>:
+
+  raye-run-windows SETUP.exe|SETUP.msi [--args "/S"]     run a setup
+  raye-run-windows --space S --run "C:\\...\\app.exe" [--args A] [--prepare]
+  raye-run-windows --space S --uninstall "COMMAND" [--name N] [--icon P]
+  raye-run-windows --space S --stop
+"""
+import json
+import os
+import shutil
+import re
+import shlex
+import subprocess
+import sys
+
+# Raye Wine, when the user installed it, comes before the standard one
+if os.access("/opt/raye-wine/bin/wine", os.X_OK):
+    os.environ["PATH"] = "/opt/raye-wine/bin:" + os.environ.get("PATH", "")
+
+CATALOG = os.environ.get("RAYE_STORE_WINDOWS_DATA") or "/usr/share/raye-store/windows-programs.json"
+SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+def spaces_root():
+    base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, "raye", "windows")
+
+
+def environment(space):
+    env = dict(os.environ)
+    env["WINEPREFIX"] = os.path.join(spaces_root(), space)
+    env.setdefault("WINEDEBUG", "-all")
+    # the Store writes the Start menu entries itself (raye-windows scan)
+    env["WINEDLLOVERRIDES"] = "winemenubuilder.exe=d"
+    return env
+
+
+def space_for(setup):
+    """The catalog's space for this setup's file name, else one made from the name."""
+    name = os.path.basename(setup).lower()
+    try:
+        with open(CATALOG, encoding="utf-8") as f:
+            for row in json.load(f)["programs"]:
+                inst = row.get("installer") or {}
+                files = [inst.get("file"), (inst.get("unpack") or {}).get("file")]
+                if name in [x.lower() for x in files if x]:
+                    return row["profile"]
+    except (OSError, ValueError, KeyError):
+        pass
+    slug = re.sub(r"[^a-z0-9]+", "-", os.path.splitext(name)[0]).strip("-")
+    return slug or "program"
+
+
+# Ubuntu does not put wineserver on the PATH
+WINESERVER = next((p for p in (shutil.which("wineserver"), "/usr/lib/x86_64-linux-gnu/wine/wineserver",
+                               "/usr/lib/wine/wineserver") if p and os.path.exists(p)), "wineserver")
+
+def prepare_space(space):
+    env = environment(space)
+    if not os.path.exists(os.path.join(env["WINEPREFIX"], "system.reg")):
+        os.makedirs(env["WINEPREFIX"], mode=0o700, exist_ok=True)
+        subprocess.run(["wineboot", "-i"], env=env, check=False)
+        subprocess.run([WINESERVER, "-w"], env=env, check=False)
+    return env
+
+
+def settle(env):
+    """Wait until Wine has finished, so the registry is on disk. After a quiet
+    setup, leftovers (an updater in the background) are stopped."""
+    quiet = env.get("RAYE_WINDOWS_SETTLE_END") == "stop"
+    try:
+        seconds = int(env.get("RAYE_WINDOWS_SETTLE") or 0)
+    except ValueError:
+        seconds = 0
+    try:
+        subprocess.run([WINESERVER, "-w"], env=env, timeout=max(seconds, 4) if quiet else None, check=False)
+    except subprocess.TimeoutExpired:
+        subprocess.run([WINESERVER, "-k"], env=env, check=False)
+
+
+def scan(space):
+    try:
+        subprocess.run(["raye-windows", "scan", space], check=False, stdout=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def split_command(command):
+    """'"C:\\a b\\x.exe" /S' or 'MsiExec.exe /X{..} /qn' -> program, arguments"""
+    command = command.strip()
+    if command.startswith('"'):
+        program, _, rest = command[1:].partition('"')
+    else:
+        m = re.match(r"(.*?\.(?:exe|msi|bat|cmd))(\s|$)", command, re.I)
+        program, rest = (m.group(1), command[m.end(1):]) if m else (command, "")
+    return program, shlex.split(rest.strip(), posix=False)
+
+
+def run_setup(setup, args):
+    space = space_for(setup)
+    env = prepare_space(space)
+    for key in ("RAYE_WINDOWS_SETTLE", "RAYE_WINDOWS_SETTLE_END"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    switches = shlex.split(args, posix=False) if args else []
+    if setup.lower().endswith(".msi"):
+        argv = ["wine", "msiexec", "/i", setup] + switches
+    else:
+        argv = ["wine", "start", "/wait", "/unix", setup] + switches
+    code = subprocess.run(argv, env=env, cwd=os.path.dirname(setup) or ".", check=False).returncode
+    settle(env)
+    scan(space)
+    return code
+
+
+def main(argv):
+    opts, rest, i = {}, [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--space", "--run", "--args", "--uninstall", "--name", "--icon") and i + 1 < len(argv):
+            opts[a[2:]] = argv[i + 1]
+            i += 2
+            continue
+        if a in ("--prepare", "--stop"):
+            opts[a[2:]] = True
+        else:
+            rest.append(a)
+        i += 1
+
+    if os.geteuid() == 0:
+        print("raye-run-windows: Windows programs are not run as root", file=sys.stderr)
+        return 2
+
+    space = opts.get("space")
+    if space is None:
+        if not rest:
+            print(__doc__.strip(), file=sys.stderr)
+            return 2
+        return run_setup(os.path.abspath(rest[0]), opts.get("args", ""))
+
+    if not SLUG.match(space):
+        print("raye-run-windows: bad space name", file=sys.stderr)
+        return 2
+    env = environment(space)
+    if opts.get("stop"):
+        subprocess.run([WINESERVER, "-k"], env=env, check=False)
+        return 0
+    if not os.path.isdir(env["WINEPREFIX"]):
+        print("raye-run-windows: %s is not installed" % space, file=sys.stderr)
+        return 1
+    if opts.get("uninstall"):
+        program, args = split_command(opts["uninstall"])
+        code = subprocess.run(["wine", "start", "/wait", program] + args, env=env, check=False).returncode
+        settle(env)
+        scan(space)
+        return code
+    if opts.get("run"):
+        if opts.get("prepare"):
+            return 0  # nothing to fetch ahead of the first start
+        args = shlex.split(opts.get("args", ""), posix=False)
+        os.execvpe("wine", ["wine", "start", opts["run"]] + args, env)
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

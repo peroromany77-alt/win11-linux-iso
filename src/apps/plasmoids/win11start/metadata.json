@@ -1,0 +1,6 @@
+{
+  "KPackageStructure": "Plasma/Applet",
+  "KPlugin": { "Id": "win11start", "Name": "Start", "Icon": "win11-start", "License": "GPL-2.0-or-later", "Version": "2.0" },
+  "X-Plasma-Provides": ["org.kde.plasma.launchermenu"],
+  "X-Plasma-API-Minimum-Version": "6.0"
+}

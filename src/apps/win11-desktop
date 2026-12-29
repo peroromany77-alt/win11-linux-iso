@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Virtual desktops, Windows 11 style:  win11-desktop new | close | view"""
+import sys
+
+import dbus
+
+SERVICE = "org.kde.KWin"
+PATH = "/VirtualDesktopManager"
+IFACE = "org.kde.KWin.VirtualDesktopManager"
+
+
+def main():
+    action = sys.argv[1] if len(sys.argv) > 1 else "view"
+    bus = dbus.SessionBus()
+    if action == "view":
+        comp = bus.get_object("org.kde.kglobalaccel", "/component/kwin")
+        dbus.Interface(comp, "org.kde.kglobalaccel.Component").invokeShortcut("Overview")
+        return 0
+    obj = bus.get_object(SERVICE, PATH)
+    mgr = dbus.Interface(obj, IFACE)
+    props = dbus.Interface(obj, "org.freedesktop.DBus.Properties")
+    desktops = props.Get(IFACE, "desktops")
+    current = str(props.Get(IFACE, "current"))
+    if action == "new":
+        if len(desktops) >= 20:
+            return 0
+        mgr.createDesktop(dbus.UInt32(len(desktops)), "Desktop %d" % (len(desktops) + 1))
+        newest = sorted(props.Get(IFACE, "desktops"), key=lambda d: int(d[0]))[-1]
+        props.Set(IFACE, "current", dbus.String(newest[1], variant_level=1))
+    elif action == "close":
+        if len(desktops) > 1:
+            mgr.removeDesktop(current)
+    else:
+        print(__doc__, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

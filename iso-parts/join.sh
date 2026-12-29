@@ -1,5 +1,4 @@
-#!/usr/bin/env bash
-# Run inside the folder that holds the part.* files
-set -e
-cat part.* > Win11-Linux-24.04-amd64.iso
-echo "c7509357d73a7015c23fc4557e51f5f1a576b5bd9cd593b1fd013bb89604f243  Win11-Linux-24.04-amd64.iso" | sha256sum -c -
+#!/bin/sh
+# joins the parts into the ISO next to the repository root and checks it
+cd "$(dirname "$0")" || exit 1
+cat part.?? > ../Win11-Linux-26.04-amd64.iso && echo "2cbd4383864acd75f9618a861dd504f3dbeb88365349135051eb37f6ee65f643  ../Win11-Linux-26.04-amd64.iso" | sha256sum -c -

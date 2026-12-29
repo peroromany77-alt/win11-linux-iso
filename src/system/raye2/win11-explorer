@@ -1,0 +1,7 @@
+#!/bin/sh
+# The name the desktop icons, Command Prompt and shortcuts use: opens Raye Files.
+case "$1" in
+  ""|--this-pc|computer:*|pc://*) exec dolphin --new-window raye:thispc ;;
+  --trash|trash:*) exec dolphin --new-window trash:/ ;;
+  *) exec dolphin --new-window "$@" ;;
+esac

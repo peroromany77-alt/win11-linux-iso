@@ -1,0 +1,9 @@
+#!/bin/sh
+# runs in a terminal window so the download can be watched
+if pkexec /usr/libexec/win11-raye-wine-apt "$1"; then
+  if [ "$1" = install ]; then echo; echo "Done. Windows programs now use Raye Wine."
+  else echo; echo "Done. Windows programs use the standard Wine again."; fi
+else
+  echo; echo "It did not finish. Check the internet connection and try again."
+fi
+printf 'Press Enter to close. '; read -r _
