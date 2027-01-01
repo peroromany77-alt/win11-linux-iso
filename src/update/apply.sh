@@ -69,6 +69,9 @@ taskbar() {
         install -D -m 644 $S/system/raye2/layout.js $L/org.kde.plasma.desktop-layout.js
     done
     install -D -m 644 $S/system/raye2/rayeshellrc /etc/skel/.config/rayeshellrc
+    # a new account starts with all of this: the once-per-account follow-up is not for it
+    mkdir -p /etc/skel/.config/win11
+    echo 1 > /etc/skel/.config/win11/update-level
     printf '[Desktop Entry]\nType=Application\nName=Raye tray defaults\nHidden=true\n' > /etc/xdg/autostart/raye-tray-defaults.desktop
 }
 
