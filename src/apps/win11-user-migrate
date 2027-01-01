@@ -121,13 +121,15 @@ def main():
         return 1  # try again at the next sign-in
     os.makedirs(os.path.dirname(MARK), exist_ok=True)
     backup()
-    changed = replace_falkon()
+    # restart first: a taskbar restarted after it was rebuilt would lose settings not written yet
+    if replace_falkon():
+        restart_taskbar()
+        if not wait_for_taskbar():
+            return 1
     new_theme()
     new_panel()
     with open(MARK, "w") as f:
         f.write("%d\n" % LEVEL)
-    if changed:
-        restart_taskbar()
     return 0
 
 

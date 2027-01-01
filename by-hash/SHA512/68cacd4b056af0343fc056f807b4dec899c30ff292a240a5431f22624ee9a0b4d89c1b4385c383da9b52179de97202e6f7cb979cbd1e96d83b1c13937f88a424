@@ -1,0 +1,76 @@
+Package: win11-gl32
+Architecture: i386
+Version: 1
+Multi-Arch: foreign
+Priority: optional
+Section: metapackages
+Maintainer: Win11 Linux <updates@win11-linux.invalid>
+Depends: libgl1-mesa-dri, mesa-vulkan-drivers, libvulkan1
+Filename: ./win11-gl32_1_i386.deb
+Size: 920
+MD5sum: 461d8d9a707d0e706ac559a92141f234
+SHA1: cbe4ef3654ae66e6dcba243e969028f91cfc5775
+SHA256: 5910a4a850f3ef1f4667e8311b074afada099e97a65b0991deaed6d49718f2a6
+SHA512: cec5058753f08d674ac7b14510de3545f860c832ebd80631485874ead8c7ffc4f88e93e03b237e9aa2ac3485a3f8290cd1c22ccd22303a9025b268ecc8b84386
+Description: 32-bit graphics libraries for Windows games
+
+Package: win11-system
+Architecture: amd64
+Version: 2027.01.01.5
+Priority: optional
+Section: metapackages
+Maintainer: Win11 Linux <updates@win11-linux.invalid>
+Depends: raye-archive-keyring, raye-shell, raye-settings, raye-theme, raye-icon-theme, raye-first-run,
+ plasma-desktop (>= 4:6.6.7-0ubuntu0.1+raye8), plasma-desktop-data, plasma-workspace (>= 4:6.6.7-0ubuntu0.1+raye9),
+ dxvk, dxvk-wine64, libvkd3d1, gamescope, steam-devices, vulkan-tools, cabextract, lutris, libxtst6,
+ x11-xkb-utils, mesa-vulkan-drivers, libvulkan1, librsvg2-common, win11-gl32,
+ raye-community, raye-account, raye-kernel, kwalletmanager, python3-pyqt5, pciutils, curl, gpg,
+ libbatterycontrol6 (>= 4:6.6.7-0ubuntu0.1+raye9),
+ libkfontinst6 (>= 4:6.6.7-0ubuntu0.1+raye9),
+ libkfontinstui6 (>= 4:6.6.7-0ubuntu0.1+raye9),
+ libklookandfeel6 (>= 4:6.6.7-0ubuntu0.1+raye9),
+ libkmpris6 (>= 4:6.6.7-0ubuntu0.1+raye9),
+ libkworkspace6-6 (>= 4:6.6.7-0ubuntu0.1+raye9),
+ libtaskmanager6 (>= 4:6.6.7-0ubuntu0.1+raye9),
+ libnotificationmanager1 (>= 4:6.6.7-0ubuntu0.1+raye9)
+Conflicts: falkon, onboard
+Filename: ./win11-system_2027.01.01.5_amd64.deb
+Size: 36468
+MD5sum: faa01fe004bbe9015ad8b4426f29e86e
+SHA1: 6c723bddace9c0d9fc8ed04d77557c8e03d912b0
+SHA256: 495937a38a619d381ce3a0cdcfdd6ff5e3683857c2be4f17e723efa5aa7a9368
+SHA512: 9989a94c3fdfb47a94bd16a8b7e3f5fa7b47526f4dc804b09d6bc01cf207eacc8c0bfd0dd91806711e9c61389ac302b64da1b00b0069af171103e755c0192764
+Description: Win11 Linux system updates
+ The Windows 11 style desktop, its tools and settings. A new version of this
+ package is how changes reach computers that are already installed.
+
+Package: win11-system
+Architecture: amd64
+Version: 2027.01.01.6
+Priority: optional
+Section: metapackages
+Maintainer: Win11 Linux <updates@win11-linux.invalid>
+Depends: raye-archive-keyring, raye-shell, raye-settings, raye-theme, raye-icon-theme, raye-first-run,
+ plasma-desktop (>= 4:6.6.7-0ubuntu0.1+raye8), plasma-desktop-data, plasma-workspace (>= 4:6.6.7-0ubuntu0.1+raye9),
+ dxvk, dxvk-wine64, libvkd3d1, gamescope, steam-devices, vulkan-tools, cabextract, lutris, libxtst6,
+ x11-xkb-utils, mesa-vulkan-drivers, libvulkan1, librsvg2-common, win11-gl32,
+ raye-community, raye-account, raye-kernel, kwalletmanager, python3-pyqt5, pciutils, curl, gpg,
+ libbatterycontrol6 (>= 4:6.6.7-0ubuntu0.1+raye9),
+ libkfontinst6 (>= 4:6.6.7-0ubuntu0.1+raye9),
+ libkfontinstui6 (>= 4:6.6.7-0ubuntu0.1+raye9),
+ libklookandfeel6 (>= 4:6.6.7-0ubuntu0.1+raye9),
+ libkmpris6 (>= 4:6.6.7-0ubuntu0.1+raye9),
+ libkworkspace6-6 (>= 4:6.6.7-0ubuntu0.1+raye9),
+ libtaskmanager6 (>= 4:6.6.7-0ubuntu0.1+raye9),
+ libnotificationmanager1 (>= 4:6.6.7-0ubuntu0.1+raye9)
+Conflicts: falkon, onboard
+Filename: ./win11-system_2027.01.01.6_amd64.deb
+Size: 36508
+MD5sum: 42da063d5008890413e6a53ef095b44e
+SHA1: f8bfbcebbfda1f7fed5ecce9b27f20c388c068ba
+SHA256: c90ef4ee119123f7b266db87a226a94f513c6d1bcaf8d607bf5428042905255b
+SHA512: 0d549801786c9edef094329d0a8e5edec883225d6df37377b8b1055e3c480df413460cf27b8ed5b5e1a92b808dad9dab7a1443bd30f81668244501aa99bef9b2
+Description: Win11 Linux system updates
+ The Windows 11 style desktop, its tools and settings. A new version of this
+ package is how changes reach computers that are already installed.
+

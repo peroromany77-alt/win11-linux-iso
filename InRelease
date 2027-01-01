@@ -2,25 +2,29 @@
 Hash: SHA512
 
 Acquire-By-Hash: yes
-Date: Fri, 01 Jan 2027 07:24:45 +0000
+Date: Fri, 01 Jan 2027 07:32:50 +0000
 Label: Win11Linux
 Origin: Win11Linux
 MD5Sum:
- 20be3402feb8ee66a2280332d2767ee0             2236 Packages
- 87752c7614e0c9ff06e85da6b02b467d             1111 Packages.gz
+ e18f7e211344165570bd87e8a10fbb64             3849 Packages
+ 001db27c54587fc3f7d4eca373e13e6a             1319 Packages.gz
+ cc004a3c0da2c768d9e56bb7fac1846a              890 Release
 SHA1:
- 6758dd71fe70ea678a2fc266301a631baa91f596             2236 Packages
- 4a6e7ce875a5e454794e65bf7ee02bf0d7e5c3b1             1111 Packages.gz
+ d10ae3cddb5bb330f1b86593507d6d878c7b113c             3849 Packages
+ 5ff45bee111adeda757170b48c505482cc0fee62             1319 Packages.gz
+ 6cf640217f113616ef5e3c9b398c1a076a865ba0              890 Release
 SHA256:
- 6e14317cd1834e29065abada5b792419b761574ab7d7ef3eb0746df6c8506f7e             2236 Packages
- 40eb8de4e44da4f2987a02e5bc69d6ed06c51892b9f1000d4e5e5636a2b8b698             1111 Packages.gz
+ 3e1701c505ee67a81f4cb5a2b01f639a676ae8c831e69304d954beb8bc9cdec4             3849 Packages
+ 2e2b5c1298c278ab4fec67a4ea63e9298df15f196bb8919d7077ff92a07e6e37             1319 Packages.gz
+ a92105acedef2809e54e9cca0cea6136d0ff864745f2f0c6e10a6c24dc05d300              890 Release
 SHA512:
- 4aa5ec74a37e7280562ade98306dbddeb2b8d5611ca55c298e74fdf3549771727f0d8c12395edfbd22f669813aa514c8c1f0570719ed93ce4262992e588b09c5             2236 Packages
- ede8a64eeaf0ba26c1a86d389e04c9bec9cc39152e19e7212e888508a2305e7e28fbe35b5d42e30690478fe24798c39acbcc6583cea49bcac809691ce3d51846             1111 Packages.gz
+ 68cacd4b056af0343fc056f807b4dec899c30ff292a240a5431f22624ee9a0b4d89c1b4385c383da9b52179de97202e6f7cb979cbd1e96d83b1c13937f88a424             3849 Packages
+ 0210929221c47dbd558f30fa036afcab00107cc6e92a148456a1c253b640087afc902cafb7340673c872a3788aa7c048f1775f6c944a46755cd2b475f4955aaa             1319 Packages.gz
+ f5c9f35f3e545d873f148a63953ff4c7d13c91495bef88c5058e168781ceff28473963ccec17dbf0b2e7637fe3fce3fd811cb665ec87bd19f5b6a132c2b9e084              890 Release
 -----BEGIN PGP SIGNATURE-----
 
-iHUEARYKAB0WIQSkGfY1h0nfh0zswOlR49Ab3mpNCgUCazdUvQAKCRBR49Ab3mpN
-CkcoAQCxSr9c9rhGzFVUq6mqUCqYqq5cZJcUEcpg6D0Zg3NhRgEAm5+6aEPEtLJf
-1prIGWqqCwCP/3pMAIbbY9bJxrrXLQk=
-=ohoy
+iHUEARYKAB0WIQSkGfY1h0nfh0zswOlR49Ab3mpNCgUCazdWogAKCRBR49Ab3mpN
+CvZAAP9yy0qsx04/TCSutQ7bKe+CjaDo/zXXVsSoVIAwCnDHQgD/VFwp5F0GVa6q
+azMcQOUkNbp0bKY+5Dww/OnhMDcUNQo=
+=qz1v
 -----END PGP SIGNATURE-----
