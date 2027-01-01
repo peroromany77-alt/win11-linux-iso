@@ -1,0 +1,59 @@
+#!/bin/bash
+# Installs Microsoft Edge from Microsoft's own repository (runs as root).
+# Nothing from Microsoft is inside the ISO: each PC downloads it itself.
+set -euo pipefail
+export LC_ALL=C DEBIAN_FRONTEND=noninteractive PATH=/usr/sbin:/usr/bin:/sbin:/bin
+BASE=${WIN11_EDGE_BASE:-https://packages.microsoft.com}
+# Microsoft's package signing keys (learn.microsoft.com/linux/packages)
+FPRS=${WIN11_EDGE_FPRS:-"BC528686B50D79E339D3721CEB3E94ADBE1229CF AA86F75E427A19DD33346403EE4D7792F748182B"}
+LIST=/etc/apt/sources.list.d/microsoft-edge.list
+KEY=/etc/apt/trusted.gpg.d/microsoft-edge.gpg
+DONE=/var/lib/win11/edge-installed
+STUB=/usr/local/share/applications/microsoft-edge.desktop
+[ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+
+finish() {
+    mkdir -p "${DONE%/*}"; touch "$DONE"
+    rm -f "$STUB"
+    update-desktop-database -q /usr/local/share/applications /usr/share/applications 2>/dev/null || true
+}
+
+exec 9>/run/win11-edge.lock
+flock -w 900 9 || { echo "another installation is still running" >&2; exit 1; }
+[ -x /usr/bin/microsoft-edge-stable ] && { finish; exit 0; }
+
+tmp=$(mktemp -d)
+ok=
+cleanup() {
+    rm -rf "$tmp"
+    # a failed attempt leaves no repository behind to disturb other updates
+    [ -n "$ok" ] || rm -f "$LIST" "$KEY"
+}
+trap cleanup EXIT
+
+echo "Getting Microsoft's signing key..."
+curl -fsSL --retry 3 --connect-timeout 30 -o "$tmp/microsoft.asc" "$BASE/keys/microsoft.asc"
+curl -fsSL --retry 3 --connect-timeout 30 -o "$tmp/microsoft-2025.asc" "$BASE/keys/microsoft-2025.asc" || rm -f "$tmp/microsoft-2025.asc"
+mkdir -m 700 "$tmp/gpg"
+for f in "$tmp"/*.asc; do
+    # every key in the file must be one of Microsoft's published ones
+    found=$(gpg --homedir "$tmp/gpg" --batch --show-keys --with-colons "$f" 2>/dev/null |
+            awk -F: '$1=="pub"{p=1} $1=="fpr"&&p{print $10; p=0}')
+    [ -n "$found" ] || { echo "not a signing key: ${f##*/}" >&2; exit 1; }
+    for k in $found; do
+        case " $FPRS " in *" $k "*) ;; *) echo "unexpected signing key $k - stopping" >&2; exit 1 ;; esac
+    done
+    gpg --homedir "$tmp/gpg" --batch --dearmor < "$f" >> "$tmp/key.gpg"
+done
+install -D -m 644 "$tmp/key.gpg" "$KEY"
+echo "deb [arch=amd64] $BASE/repos/edge stable main" > "$LIST"
+
+echo "Downloading Microsoft Edge..."
+apt-get update -o DPkg::Lock::Timeout=600 2>&1 | tee "$tmp/update.log"
+apt-get install -y -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confold microsoft-edge-stable
+[ -x /usr/bin/microsoft-edge-stable ] || { echo "Microsoft Edge did not install" >&2; exit 1; }
+ok=1
+# Edge's own package may add a second source file for the same repository
+if [ -f /etc/apt/sources.list.d/microsoft-edge.sources ]; then rm -f "$LIST"; fi
+finish
+echo "Microsoft Edge is installed."

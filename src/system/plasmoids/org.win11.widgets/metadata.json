@@ -1,0 +1,6 @@
+{
+  "KPackageStructure": "Plasma/Applet",
+  "X-Plasma-API-Minimum-Version": "6.0",
+  "KPlugin": { "Id": "org.win11.widgets", "Name": "Widgets", "Name[ar]": "الأدوات", "Description": "Weather and widgets board",
+               "Icon": "weather-few-clouds", "Category": "Windows and Tasks", "Version": "1.0", "License": "GPL-3.0-or-later" }
+}

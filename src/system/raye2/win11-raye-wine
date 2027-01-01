@@ -1,0 +1,14 @@
+#!/bin/sh
+# "Install Raye Wine": downloads Raye Linux's build of Wine from their signed
+# package repository and makes .exe programs use it. Ubuntu's Wine stays
+# installed and is used again if Raye Wine is removed.
+T="Raye Wine"
+say() { kdialog --title "$T" "$@"; }
+if [ -x /opt/raye-wine/bin/wine ]; then
+  say --yesno "Raye Wine is installed. Windows programs use it.\n\nRemove it and go back to the standard Wine?" || exit 0
+  action=remove
+else
+  say --yesno "Raye Wine is Raye Linux's version of Wine for running Windows programs.\n\nDownload and install it? It needs internet (about 240 MB) and your password." || exit 0
+  action=install
+fi
+exec konsole --hide-menubar -p tabtitle="$T" -e /usr/libexec/win11-raye-wine-terminal $action

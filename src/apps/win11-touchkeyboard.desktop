@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Touch Keyboard
+Name[ar]=لوحة المفاتيح على الشاشة
+Exec=win11-touchkeyboard
+Icon=input-keyboard-virtual
+Categories=Utility;Accessibility;
+X-KDE-StartupNotify=false
+StartupNotify=false

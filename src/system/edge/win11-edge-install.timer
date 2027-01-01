@@ -1,0 +1,11 @@
+[Unit]
+Description=Retry installing Microsoft Edge until it succeeds
+ConditionPathExists=!/var/lib/win11/edge-installed
+ConditionKernelCommandLine=!boot=casper
+
+[Timer]
+OnBootSec=90
+OnUnitInactiveSec=30min
+
+[Install]
+WantedBy=timers.target

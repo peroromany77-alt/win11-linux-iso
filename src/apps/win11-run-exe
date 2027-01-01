@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""Run a Windows program (.exe, .msi, .bat, .lnk) with Wine, and say why if it does not work."""
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+
+LOG_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "win11", "programs")
+
+# missing file -> winetricks component that provides it (downloads from Microsoft, needs internet)
+COMPONENTS = [
+    (r"^mfc140u?\.dll$|^(msvcp|vcruntime|concrt|vccorlib)140", "vcrun2022", "Visual C++ 2015-2022"),
+    (r"^(mfc|msvcp|msvcr)120", "vcrun2013", "Visual C++ 2013"),
+    (r"^(mfc|msvcp|msvcr)110", "vcrun2012", "Visual C++ 2012"),
+    (r"^(mfc|msvcp|msvcr)100", "vcrun2010", "Visual C++ 2010"),
+    (r"^mfc42u?\.dll$", "mfc42", "Microsoft MFC 4.2"),
+    (r"^msvbvm60\.dll$", "vb6run", "Visual Basic 6"),
+    (r"^d3dx9_\d+\.dll$", "d3dx9", "DirectX 9 files"),
+]
+
+
+def kdialog(*args):
+    if not shutil.which("kdialog"):
+        return 1
+    return subprocess.run(["kdialog"] + list(args), check=False).returncode
+
+
+def pe_info(path):
+    """('x86' | 'x64' | 'arm' | None, is_dotnet). None means it is not a modern Windows program."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(64)
+            if head[:2] != b"MZ":
+                return None, False
+            f.seek(struct.unpack_from("<I", head, 60)[0])
+            pe = f.read(264)
+            if pe[:4] != b"PE\0\0":
+                return "dos", False
+            machine = struct.unpack_from("<H", pe, 4)[0]
+            magic = struct.unpack_from("<H", pe, 24)[0]
+            clr_at = 24 + (112 if magic == 0x20B else 96) + 14 * 8
+            clr = struct.unpack_from("<I", pe, clr_at)[0] if len(pe) >= clr_at + 4 else 0
+    except (OSError, struct.error):
+        return None, False
+    return {0x14C: "x86", 0x8664: "x64", 0xAA64: "arm", 0x1C4: "arm"}.get(machine), bool(clr)
+
+
+def missing_files(log):
+    found = re.findall(r"Library (\S+) \(which is needed by .*?\) not found", log)
+    found += re.findall(r"err:module:\S+ (\S+?\.dll) not found", log)
+    return sorted(set(x.lower() for x in found))
+
+
+def explain(name, log, dotnet):
+    """Plain-language reason, plus (component, label) when it can be installed."""
+    missing = missing_files(log)
+    if missing:
+        for pattern, comp, label in COMPONENTS:
+            if any(re.search(pattern, m) for m in missing):
+                return ("%s needs %s, which is not installed (%s)." % (name, label, ", ".join(missing)),
+                        (comp, label))
+        return "%s needs a file that is not on this system: %s" % (name, ", ".join(missing)), None
+    low = log.lower()
+    if "bad exe format" in low or "bad format" in low:
+        return "%s is damaged or was not downloaded completely. Download it again." % name, None
+    if re.search(r"ntoskrnl|\.sys\b.*(failed|error)|winedevice", low) and "err:" in low:
+        return ("%s needs a Windows driver (common with anti-cheat, antivirus and device tools). "
+                "Drivers made for Windows cannot run here." % name), None
+    if dotnet and ("mscoree" in low or "mono" in low):
+        return "%s is a .NET program that uses a feature this system does not support." % name, None
+    return "%s closed with an error. Not every Windows program works here." % name, None
+
+
+def fail(name, text, component=None, log_path=None):
+    text += "\n\nPrograms that need real Windows can run in a Windows virtual machine."
+    if component:
+        comp, label = component
+        if kdialog("--title", "Windows program", "--yesno",
+                   "%s\n\nDownload and install %s now? (needs internet)" % (text, label)) == 0:
+            kdialog("--title", "Windows program", "--passivepopup",
+                    "Installing %s. This can take several minutes." % label, "30")
+            code = subprocess.run(["winetricks", "-q", comp], check=False).returncode
+            if code == 0:
+                return True
+            kdialog("--title", "Windows program", "--error",
+                    "%s could not be installed. Check the internet connection." % label)
+        return False
+    if log_path and os.path.getsize(log_path):
+        if kdialog("--title", "Windows program", "--warningyesno", text, "--yes-label", "Show details",
+                   "--no-label", "Close") == 0:
+            subprocess.Popen(["xdg-open", log_path])
+    else:
+        kdialog("--title", "Windows program", "--error", text)
+    return False
+
+
+def downloads_dir():
+    try:
+        out = subprocess.run(["xdg-user-dir", "DOWNLOAD"], capture_output=True, text=True, check=False).stdout.strip()
+    except OSError:
+        out = ""
+    return os.path.realpath(out or os.path.expanduser("~/Downloads"))
+
+
+def allowed_to_run(path, name):
+    """Like Windows: ask before running a program that sits in Downloads."""
+    folder = downloads_dir()
+    if folder == os.path.realpath(os.path.expanduser("~")) or not os.path.realpath(path).startswith(folder + os.sep):
+        return True
+    if not shutil.which("kdialog"):
+        return True
+    return kdialog("--title", "Open file - security warning",
+                   "--warningcontinuecancel",
+                   "Do you want to run %s?\n\nIt is in your Downloads folder. Programs from the internet can harm "
+                   "your files. Run it only if you trust where it came from." % name,
+                   "--continue-label", "Run") == 0
+
+
+def use_raye_wine():
+    """Raye Wine, when the user installed it, comes before the standard one."""
+    if os.access("/opt/raye-wine/bin/wine", os.X_OK):
+        os.environ["PATH"] = "/opt/raye-wine/bin:" + os.environ.get("PATH", "")
+        os.environ["WINE"] = "/opt/raye-wine/bin/wine"
+
+
+def command(path):
+    low = path.lower()
+    if low.endswith(".msi"):
+        return ["wine", "msiexec", "/i", path]
+    if low.endswith((".bat", ".cmd")):
+        return ["wine", "start", "/wait", "/unix", path]
+    return ["wine", "start", "/wait", "/unix", path]
+
+
+def main(argv):
+    if os.geteuid() == 0:
+        print("Windows programs are not run as administrator. Use a normal window.", file=sys.stderr)
+        return 1
+    use_raye_wine()
+    if not argv:
+        print("usage: win11-run-exe program.exe [arguments]", file=sys.stderr)
+        return 2
+    path = os.path.abspath(argv[0])
+    name = os.path.basename(path)
+    if not os.path.isfile(path):
+        fail(name, "Can't find %s." % path)
+        return 1
+    low = name.lower()
+    if low.endswith((".msix", ".appx", ".msixbundle", ".appxbundle")):
+        fail(name, "%s is a Microsoft Store package. These only install on Windows. "
+                   "Look for a .exe or .msi download of the same program." % name)
+        return 1
+    dotnet = False
+    if low.endswith(".exe"):
+        arch, dotnet = pe_info(path)
+        if arch is None:
+            fail(name, "%s is not a Windows program, or the download is damaged." % name)
+            return 1
+        if arch == "arm":
+            fail(name, "%s is made for ARM processors. Download the x64 (64-bit) or x86 version." % name)
+            return 1
+    if not allowed_to_run(path, name):
+        return 0
+    env = dict(os.environ)
+    # keep error messages (needed to explain failures), drop the noise
+    env["WINEDEBUG"] = "fixme-all"
+    env.pop("WINEDLLOVERRIDES", None)
+    prefix = env.get("WINEPREFIX", os.path.expanduser("~/.wine"))
+    os.makedirs(LOG_DIR, exist_ok=True)
+    log_path = os.path.join(LOG_DIR, re.sub(r"[^\w.-]", "_", name) + ".log")
+    if not os.path.isdir(prefix):
+        kdialog("--title", "Windows program", "--passivepopup",
+                "Preparing Windows compatibility (first time only, about a minute)...", "40")
+        subprocess.run(["wineboot", "-u"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    # Direct3D on Vulkan when this PC has a graphics card for it
+    if os.access("/usr/libexec/win11-dxvk", os.X_OK):
+        subprocess.run(["/usr/libexec/win11-dxvk", "auto"], env=env, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=False)
+    for attempt in (1, 2):
+        start = time.monotonic()
+        with open(log_path, "wb") as out:
+            code = subprocess.run(command(path) + argv[1:], env=env, cwd=os.path.dirname(path),
+                                  stdout=out, stderr=subprocess.STDOUT, check=False).returncode
+        took = time.monotonic() - start
+        with open(log_path, "rb") as f:
+            log = f.read(400_000).decode("utf-8", "replace")
+        # a long session that ends with a non-zero code is the program's own business
+        if code == 0 or (took > 20 and not missing_files(log)):
+            return 0
+        text, component = explain(name, log, dotnet)
+        if attempt == 1 and fail(name, text, component, log_path):
+            continue
+        if attempt == 2:
+            fail(name, text, None, log_path)
+        return code or 1
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

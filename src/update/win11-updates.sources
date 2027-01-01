@@ -1,0 +1,4 @@
+Types: deb
+URIs: https://raw.githubusercontent.com/peroromany77-alt/win11-linux-iso/updates
+Suites: ./
+Signed-By: /usr/share/keyrings/win11-updates.gpg

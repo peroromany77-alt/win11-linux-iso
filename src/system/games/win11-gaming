@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Gaming: what Windows games need, in one window."""
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, "/usr/share/win11")
+from PyQt5 import QtCore, QtWidgets  # noqa: E402
+import win11ui as ui  # noqa: E402
+
+DXVK = "/usr/libexec/win11-dxvk"
+
+
+def run(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def graphics():
+    """Name of the Vulkan device and whether it is a real graphics card."""
+    name, real = "", False
+    for line in run("vulkaninfo", "--summary").splitlines():
+        line = line.strip()
+        if line.startswith("deviceType"):
+            kind = line.split("=", 1)[1].strip()
+            real = real or kind.endswith(("DISCRETE_GPU", "INTEGRATED_GPU"))
+        elif line.startswith("deviceName") and (not name or "llvmpipe" in name):
+            name = line.split("=", 1)[1].strip()
+    return name, real
+
+
+def terminal_install(package, title):
+    """Install in a visible terminal: licences and errors are shown there."""
+    script = ('pkexec sh -c "apt-get update; apt-get install %s"; '
+              'printf "\\nPress Enter to close. "; read x' % package)
+    ui.spawn(["konsole", "--hide-menubar", "-p", "tabtitle=" + title, "-e", "sh", "-c", script])
+
+
+class Window(QtWidgets.QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Gaming")
+        self.setWindowIcon(ui.icon("applications-games", "input-gaming"))
+        self.resize(620, 560)
+        box = QtWidgets.QVBoxLayout(self)
+        box.setContentsMargins(20, 18, 20, 18)
+        box.setSpacing(8)
+        title = QtWidgets.QLabel("Gaming  ·  الألعاب")
+        title.setStyleSheet("font-size: 18pt; font-weight: 600;")
+        box.addWidget(title)
+
+        name, real = graphics()
+        if not name:
+            text = "No Vulkan graphics found. Games will be slow or will not start.\nلا يوجد كارت شاشة يدعم Vulkan."
+        elif not real:
+            text = "Software rendering only (%s). Heavy games will not be playable.\nرسم بالمعالج فقط: الألعاب التقيلة لن تعمل جيداً." % name
+        else:
+            text = "Graphics card: %s\nكارت الشاشة جاهز للألعاب." % name
+        self.card(box, "Graphics  ·  كارت الشاشة", text)
+
+        self.dxvk = self.button("", self.toggle_dxvk)
+        self.show_dxvk()
+        self.card(box, "Direct3D on Vulkan (DXVK)",
+                  "Faster Direct3D 8-11 for 64-bit Windows games. Turns on by itself with a real graphics card.",
+                  self.dxvk)
+
+        self.card(box, "Steam", "Store and library. Its Proton runs many Windows games. You accept Valve's licence while installing.",
+                  self.button("Open" if os.path.exists("/usr/games/steam") else "Install", self.steam))
+        self.card(box, "Lutris", "Set up games from other stores and old installers.",
+                  self.button("Open", lambda: ui.spawn(["lutris"])))
+        self.card(box, "Raye Wine", "Raye Linux's Wine with its own game improvements (download, about 240 MB).",
+                  self.button("Manage", lambda: ui.spawn(["win11-raye-wine"])))
+        self.card(box, "Raye Proton", "Raye Linux's Proton for Steam (download from Raye, about 400 MB).",
+                  self.button("Install", lambda: terminal_install("raye-proton", "Raye Proton")))
+        note = QtWidgets.QLabel("Games with anti-cheat drivers (for example Valorant or FACEIT) do not run on Linux.")
+        note.setObjectName("sub")
+        note.setWordWrap(True)
+        box.addWidget(note)
+        box.addStretch(1)
+
+    def card(self, parent, title, text, control=None):
+        frame = QtWidgets.QFrame()
+        frame.setObjectName("card")
+        row = QtWidgets.QHBoxLayout(frame)
+        row.setContentsMargins(14, 10, 14, 10)
+        col = QtWidgets.QVBoxLayout()
+        head = QtWidgets.QLabel(title)
+        head.setStyleSheet("font-weight: 600;")
+        sub = QtWidgets.QLabel(text)
+        sub.setObjectName("sub")
+        sub.setWordWrap(True)
+        col.addWidget(head)
+        col.addWidget(sub)
+        row.addLayout(col, 1)
+        if control:
+            row.addWidget(control)
+        parent.addWidget(frame)
+
+    def button(self, text, action):
+        b = QtWidgets.QPushButton(text)
+        b.setMinimumWidth(90)
+        b.clicked.connect(lambda _=False: action())
+        return b
+
+    def steam(self):
+        if os.path.exists("/usr/games/steam"):
+            ui.spawn(["/usr/games/steam"])
+        else:
+            terminal_install("steam-installer", "Steam")
+
+    def show_dxvk(self):
+        self.dxvk_on = run(DXVK, "status").strip() == "on"
+        self.dxvk.setText("Turn off" if self.dxvk_on else "Turn on")
+
+    def toggle_dxvk(self):
+        self.setCursor(QtCore.Qt.WaitCursor)
+        run(DXVK, "off" if self.dxvk_on else "on")
+        self.unsetCursor()
+        self.show_dxvk()
+
+
+def main():
+    a = ui.app(sys.argv, "Gaming", "win11-gaming")
+    w = Window()
+    w.show()
+    return a.exec_()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

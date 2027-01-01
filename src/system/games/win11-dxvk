@@ -1,0 +1,57 @@
+#!/bin/bash
+# Direct3D on Vulkan (DXVK) for the Wine prefix of this user.
+#   win11-dxvk auto   turn it on when a real graphics card with Vulkan is present
+#   win11-dxvk on|off|status
+P=${WINEPREFIX:-$HOME/.wine}
+SRC=/usr/lib/dxvk/wine64
+SYS=$P/drive_c/windows/system32
+DLLS="d3d8 d3d9 d3d10core d3d11 dxgi"
+OFF=$P/.win11-dxvk-off
+KEY='HKCU\Software\Wine\DllOverrides'
+export WINEDEBUG=-all
+
+active() { [ -L "$SYS/d3d11.dll" ] && [ "$(readlink "$SYS/d3d11.dll")" = "$SRC/d3d11.dll.so" ]; }
+
+# a Vulkan device that is a real GPU, not the software renderer
+hardware() {
+    [ -n "${WIN11_DXVK_CPU:-}" ] && return 0
+    command -v vulkaninfo >/dev/null || return 1
+    timeout 20 vulkaninfo --summary 2>/dev/null | grep -qE 'deviceType += PHYSICAL_DEVICE_TYPE_(DISCRETE|INTEGRATED)_GPU'
+}
+
+enable() {
+    [ -d "$SYS" ] && [ -d "$SRC" ] || return 1
+    for d in $DLLS; do
+        [ -e "$SRC/$d.dll.so" ] || continue
+        [ -f "$SYS/$d.dll" ] && [ ! -L "$SYS/$d.dll" ] && mv -f "$SYS/$d.dll" "$SYS/$d.dll.wine"
+        ln -sfn "$SRC/$d.dll.so" "$SYS/$d.dll"
+        # "native,builtin": 32-bit programs, which have no DXVK here, keep Wine's own
+        wine reg add "$KEY" /v "$d" /d native,builtin /f >/dev/null 2>&1
+    done
+}
+
+disable() {
+    for d in $DLLS; do
+        if [ -L "$SYS/$d.dll" ]; then
+            rm -f "$SYS/$d.dll"
+            [ -f "$SYS/$d.dll.wine" ] && mv "$SYS/$d.dll.wine" "$SYS/$d.dll"
+        fi
+        wine reg delete "$KEY" /v "$d" /f >/dev/null 2>&1
+    done
+    true
+}
+
+case ${1:-status} in
+    auto)
+        # Raye Wine brings its own DXVK
+        [ -x /opt/raye-wine/bin/wine ] && exit 0
+        [ -e "$OFF" ] && exit 0
+        active && exit 0
+        [ -d "$SYS" ] && hardware && enable
+        exit 0 ;;
+    on)     [ -d "$SYS" ] || wineboot -u >/dev/null 2>&1; rm -f "$OFF"; enable ;;
+    off)    disable; [ -d "$P" ] && touch "$OFF" ;;
+    status) if active; then echo on; else echo off; fi ;;
+    hardware) hardware ;;
+    *)      echo "usage: win11-dxvk auto|on|off|status|hardware" >&2; exit 2 ;;
+esac

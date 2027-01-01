@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <!-- KDE refuses to open anything it classes as a Linux "executable", which the stock .exe type is.
+       Give .exe files their own type so a double-click goes to the Windows program launcher. -->
+  <mime-type type="application/x-win11-program">
+    <comment>Windows program</comment>
+    <comment xml:lang="ar">برنامج ويندوز</comment>
+    <sub-class-of type="application/octet-stream"/>
+    <icon name="application-x-ms-dos-executable"/>
+    <glob pattern="*.exe" weight="90"/>
+    <magic priority="90"><match type="string" offset="0" value="MZ"/></magic>
+  </mime-type>
+  <!-- and take *.exe away from the stock types, or content sniffing picks them again -->
+  <mime-type type="application/x-msdownload"><glob-deleteall/><glob pattern="*.dll"/></mime-type>
+  <mime-type type="application/vnd.microsoft.portable-executable"><glob-deleteall/></mime-type>
+  <mime-type type="application/x-dosexec"><glob-deleteall/></mime-type>
+  <mime-type type="application/x-ms-ne-executable"><glob-deleteall/></mime-type>
+</mime-info>

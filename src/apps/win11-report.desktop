@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Report a problem
+Name[ar]=تقرير مشكلة
+Comment=Collect graphics, game and update details into one file to send
+Exec=win11-report
+Icon=tools-report-bug
+Terminal=false
+Categories=System;Settings;
+Keywords=report;problem;error;games;log;win11;

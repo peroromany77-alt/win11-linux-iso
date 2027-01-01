@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Win11 Linux update follow-up
+Exec=/usr/libexec/win11-user-migrate
+NoDisplay=true
+OnlyShowIn=KDE;
+X-KDE-autostart-phase=2

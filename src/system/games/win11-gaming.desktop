@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Gaming
+Name[ar]=الألعاب
+Comment=What Windows games need
+Exec=win11-gaming
+Icon=applications-games
+Categories=Game;Settings;

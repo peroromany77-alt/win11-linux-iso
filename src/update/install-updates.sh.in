@@ -1,0 +1,52 @@
+#!/bin/sh
+# Win11 Linux: connect an installed copy to the update channel and bring it up to date.
+# Run once:  sudo sh install-updates.sh
+# Later versions then arrive by themselves in Windows Update.
+set -e
+URL=${WIN11_UPDATE_URL:-https://raw.githubusercontent.com/peroromany77-alt/win11-linux-iso/updates}
+stop() { echo; echo "STOPPED: $*" >&2; exit 1; }
+
+[ "$(id -u)" = 0 ] || stop "run it like this:  sudo sh install-updates.sh"
+. /etc/os-release
+[ "$VERSION_ID" = 26.04 ] && dpkg -s raye-shell >/dev/null 2>&1 ||
+    stop "this is not Win11 Linux 26.04 with the Raye features. The old 24.04 version cannot be updated: install the new ISO."
+grep -q 'boot=casper' /proc/cmdline && stop "you are running from the USB stick. Install the system first, then update it."
+[ "$(df --output=avail -k / | tail -1)" -ge 4000000 ] || stop "less than 4 GB is free on the system disk."
+
+echo "1/4  Adding the update key and channel"
+base64 -d > /usr/share/keyrings/win11-updates.gpg <<'KEY'
+@KEY@
+KEY
+chmod 644 /usr/share/keyrings/win11-updates.gpg
+cat > /etc/apt/sources.list.d/win11-updates.sources <<SOURCES
+Types: deb
+URIs: $URL
+Suites: ./
+Signed-By: /usr/share/keyrings/win11-updates.gpg
+SOURCES
+cat > /etc/apt/preferences.d/win11-raye <<'PREF'
+@PREF@
+PREF
+mkdir -p /var/lib/win11
+[ -s /var/lib/win11/splash ] || readlink -f /etc/alternatives/default.plymouth > /var/lib/win11/splash
+
+echo "2/4  Looking for updates"
+dpkg --add-architecture i386
+apt-get update
+apt-cache policy win11-system | grep -q 'Candidate: [0-9]' ||
+    stop "the update channel could not be read. Check the internet connection and run this again."
+
+echo "3/4  Downloading and installing (this can take a while; keep the computer on)"
+export DEBIAN_FRONTEND=noninteractive
+apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=300 \
+    -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold win11-system ||
+    stop "the installation did not finish. Run this again; if it stops again, send a photo of this window."
+
+echo "4/4  Finishing"
+systemctl daemon-reload 2>/dev/null || true
+systemctl start --no-block win11-edge-install.timer 2>/dev/null || true
+echo
+echo "Done. Win11 Linux is now version $(cat /var/lib/win11/version 2>/dev/null)."
+grep -q '^FAILED' /var/log/win11-update.log 2>/dev/null &&
+    echo "Some steps failed, see /var/log/win11-update.log (or run: win11-report)."
+echo "Restart the computer now."

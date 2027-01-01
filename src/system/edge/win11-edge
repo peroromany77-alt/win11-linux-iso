@@ -1,0 +1,17 @@
+#!/bin/bash
+# "Microsoft Edge": starts it, and installs it first when it is not there yet.
+E=/usr/bin/microsoft-edge-stable
+[ -x "$E" ] && exec "$E" "$@"
+T="Microsoft Edge"
+kdialog --title "$T" --yesno "Microsoft Edge is not on this PC yet.\n\nDownload it from Microsoft and install it now? (about 200 MB, needs internet)" || exit 0
+log=${XDG_CACHE_HOME:-$HOME/.cache}/win11-edge.log
+mkdir -p "${log%/*}"
+bar=$(kdialog --title "$T" --progressbar "Downloading and installing Microsoft Edge..." 0)
+if pkexec /usr/libexec/win11-edge-install > "$log" 2>&1; then ok=1; else ok=; fi
+[ -n "$bar" ] && qdbus6 $bar close >/dev/null 2>&1
+if [ -z "$ok" ] || [ ! -x "$E" ]; then
+    kdialog --title "$T" --error "Microsoft Edge could not be installed.\n\nCheck the internet connection and try again.\nDetails: $log"
+    exit 1
+fi
+kbuildsycoca6 >/dev/null 2>&1
+exec "$E" "$@"

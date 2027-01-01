@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Once per account, after an update: give an existing user what a new account gets
+(theme, taskbar buttons, Edge instead of Falkon). A copy of the old settings is kept."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+LEVEL = 1
+HOME = os.path.expanduser("~")
+CONF = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+MARK = os.path.join(CONF, "win11", "update-level")
+LAYOUT = "/usr/share/win11-system/system/raye2/layout.js"
+OLD_THEME = "com.github.yeyushengfan258.Win11OS"
+FILES = ("plasma-org.kde.plasma.desktop-appletsrc", "plasmashellrc", "kdeglobals", "kwinrc",
+         "rayeshellrc", "mimeapps.list", "kdedefaults")
+
+
+def run(*cmd, timeout=90):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(cmd[0], e, file=sys.stderr)
+        return None
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def shell(script):
+    """Run a script inside the taskbar process and return what it prints, None if that failed."""
+    p = run("qdbus6", "org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.evaluateScript", script)
+    return p.stdout if p and p.returncode == 0 else None
+
+
+def wait_for_taskbar():
+    for _ in range(90):
+        out = shell("print(panels().length)")
+        if out is not None and out.strip() not in ("", "0"):
+            time.sleep(8)  # let a first sign-in finish building it
+            return True
+        time.sleep(2)
+    return False
+
+
+def backup():
+    dest = os.path.join(CONF, "win11", "backup-before-update-%d" % LEVEL)
+    if os.path.isdir(dest):
+        return
+    os.makedirs(dest)
+    for name in FILES:
+        src = os.path.join(CONF, name)
+        if os.path.isdir(src):
+            shutil.copytree(src, os.path.join(dest, name), symlinks=True)
+        elif os.path.isfile(src):
+            shutil.copy2(src, os.path.join(dest, name))
+
+
+def replace_falkon():
+    """Returns True when a pinned entry was changed."""
+    changed = False
+    for name in ("rayeshellrc", "mimeapps.list", "kdeglobals"):
+        path = os.path.join(CONF, name)
+        text = read(path)
+        new = text.replace("org.kde.falkon.desktop", "microsoft-edge.desktop")
+        if new != text:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(new)
+            changed = True
+    return changed
+
+
+def restart_taskbar():
+    """The running taskbar remembers the old pins; start it again so it reads the new ones."""
+    p = run("systemctl", "--user", "is-active", "--quiet", "plasma-plasmashell.service")
+    if p and p.returncode == 0:
+        run("systemctl", "--user", "restart", "plasma-plasmashell.service")
+    else:
+        subprocess.Popen(["plasmashell", "--replace"], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def new_theme():
+    """Only for accounts still on the theme the old version shipped; another choice stays."""
+    if not read(os.path.join(CONF, "kdedefaults", "package")).startswith(OLD_THEME):
+        return
+    if not os.path.isdir("/usr/share/plasma/look-and-feel/org.raye.night.desktop"):
+        return
+    run("plasma-apply-lookandfeel", "-a", "org.raye.night.desktop")
+    run("plasma-apply-colorscheme", "RayeNightAccent")
+
+
+# the panel part of the layout new accounts get (without its wallpaper lines)
+def new_panel():
+    layout = read(LAYOUT).split("var all = desktopsForActivity")[0]
+    have = shell("print(panels().some(function (p) { return p.widgets().some("
+                 "function (w) { return w.type == 'org.win11.widgets' }) }))")
+    if not layout or have is None or have.strip() == "true":
+        return
+    remove = ("panels().forEach(function (p) { if (p.widgets().some(function (w) {"
+              " return w.type.indexOf('org.raye.') == 0 })) p.remove() });\n")
+    if shell(remove + layout) is None:
+        raise RuntimeError("the taskbar could not be updated")
+
+
+def main():
+    try:
+        done = int(read(MARK).strip() or 0)
+    except ValueError:
+        done = 0
+    if done >= LEVEL or "boot=casper" in read("/proc/cmdline"):
+        return 0
+    if not wait_for_taskbar():
+        return 1  # try again at the next sign-in
+    os.makedirs(os.path.dirname(MARK), exist_ok=True)
+    backup()
+    changed = replace_falkon()
+    new_theme()
+    new_panel()
+    with open(MARK, "w") as f:
+        f.write("%d\n" % LEVEL)
+    if changed:
+        restart_taskbar()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,6 @@
+# pinned apps for new users (Raye Settings and the shell write changes here)
+[Taskbar]
+Pinned=org.kde.dolphin.desktop,microsoft-edge.desktop,org.raye.store.desktop,org.raye.settings.desktop,win11-ai.desktop
+
+[Start]
+Pinned=org.kde.dolphin.desktop,microsoft-edge.desktop,org.raye.store.desktop,org.raye.settings.desktop,win11-ai.desktop,win11-cmd.desktop,win11-powershell.desktop,win11-taskmgr.desktop,org.raye.controlpanel.desktop,org.raye.regedit.desktop,org.kde.kate.desktop,org.kde.gwenview.desktop,vlc.desktop,org.kde.elisa.desktop,org.raye.clock.desktop,org.raye.calendar.desktop,org.kde.spectacle.desktop,org.raye.scan.desktop

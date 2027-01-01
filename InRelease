@@ -1,0 +1,26 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Acquire-By-Hash: yes
+Date: Fri, 01 Jan 2027 07:24:45 +0000
+Label: Win11Linux
+Origin: Win11Linux
+MD5Sum:
+ 20be3402feb8ee66a2280332d2767ee0             2236 Packages
+ 87752c7614e0c9ff06e85da6b02b467d             1111 Packages.gz
+SHA1:
+ 6758dd71fe70ea678a2fc266301a631baa91f596             2236 Packages
+ 4a6e7ce875a5e454794e65bf7ee02bf0d7e5c3b1             1111 Packages.gz
+SHA256:
+ 6e14317cd1834e29065abada5b792419b761574ab7d7ef3eb0746df6c8506f7e             2236 Packages
+ 40eb8de4e44da4f2987a02e5bc69d6ed06c51892b9f1000d4e5e5636a2b8b698             1111 Packages.gz
+SHA512:
+ 4aa5ec74a37e7280562ade98306dbddeb2b8d5611ca55c298e74fdf3549771727f0d8c12395edfbd22f669813aa514c8c1f0570719ed93ce4262992e588b09c5             2236 Packages
+ ede8a64eeaf0ba26c1a86d389e04c9bec9cc39152e19e7212e888508a2305e7e28fbe35b5d42e30690478fe24798c39acbcc6583cea49bcac809691ce3d51846             1111 Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iHUEARYKAB0WIQSkGfY1h0nfh0zswOlR49Ab3mpNCgUCazdUvQAKCRBR49Ab3mpN
+CkcoAQCxSr9c9rhGzFVUq6mqUCqYqq5cZJcUEcpg6D0Zg3NhRgEAm5+6aEPEtLJf
+1prIGWqqCwCP/3pMAIbbY9bJxrrXLQk=
+=ohoy
+-----END PGP SIGNATURE-----

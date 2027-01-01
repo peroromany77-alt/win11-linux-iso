@@ -1,0 +1,555 @@
+#!/usr/bin/python3
+"""Windows 11 style touch keyboard for X11 (Arabic / English). Never takes the focus.
+
+win11-touchkeyboard           show it (or close it when it is already open)
+Modes as in Windows 11: default, small, split, traditional; dark or light; docked or floating.
+Keys are typed with the XTEST extension. Characters are sent by symbol (a spare key is
+mapped to them on demand), so they come out right whatever layout is active.
+"""
+import ctypes
+import ctypes.util
+import fcntl
+import os
+import signal
+import string
+import subprocess
+import sys
+
+from PyQt5 import QtCore, QtGui, QtWidgets
+
+# ---------------------------------------------------------------- X11 (ctypes)
+X11 = ctypes.CDLL("libX11.so.6")
+XT = ctypes.CDLL("libXtst.so.6")
+P = ctypes.c_void_p
+X11.XOpenDisplay.restype = P
+X11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+X11.XKeysymToKeycode.argtypes = [P, ctypes.c_ulong]
+X11.XKeysymToKeycode.restype = ctypes.c_ubyte
+X11.XDisplayKeycodes.argtypes = [P, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+X11.XGetKeyboardMapping.argtypes = [P, ctypes.c_ubyte, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+X11.XGetKeyboardMapping.restype = ctypes.POINTER(ctypes.c_ulong)
+X11.XChangeKeyboardMapping.argtypes = [P, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_ulong), ctypes.c_int]
+X11.XSync.argtypes = [P, ctypes.c_int]
+X11.XFree.argtypes = [P]
+X11.XkbGetState.argtypes = [P, ctypes.c_uint, P]
+X11.XkbLockGroup.argtypes = [P, ctypes.c_uint, ctypes.c_uint]
+XT.XTestFakeKeyEvent.argtypes = [P, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+
+SYM = {"BackSpace": 0xff08, "Tab": 0xff09, "Return": 0xff0d, "Escape": 0xff1b, "Left": 0xff51, "Up": 0xff52,
+       "Right": 0xff53, "Down": 0xff54, "Delete": 0xffff, "Shift": 0xffe1, "Control": 0xffe3, "Alt": 0xffe9,
+       "Super": 0xffeb, "space": 0x20}
+
+
+class Typist:
+    def __init__(self):
+        self.d = X11.XOpenDisplay(None)
+        if not self.d:
+            sys.exit("no X display")
+        lo, hi = ctypes.c_int(), ctypes.c_int()
+        X11.XDisplayKeycodes(self.d, ctypes.byref(lo), ctypes.byref(hi))
+        per = ctypes.c_int()
+        count = hi.value - lo.value + 1
+        table = X11.XGetKeyboardMapping(self.d, lo.value, count, ctypes.byref(per))
+        self.spare = [lo.value + i for i in range(count)
+                      if not any(table[i * per.value + j] for j in range(per.value))]
+        X11.XFree(table)
+        self.mapped = {}          # keysym -> spare keycode, oldest first
+
+    def _event(self, code, down):
+        XT.XTestFakeKeyEvent(self.d, code, 1 if down else 0, 0)
+
+    def _spare_for(self, sym):
+        code = self.mapped.pop(sym, None)
+        fresh = code is None
+        if fresh:
+            used = set(self.mapped.values())
+            code = next((c for c in self.spare if c not in used), None)
+            if code is None:
+                code = self.mapped.pop(next(iter(self.mapped)))
+            syms = (ctypes.c_ulong * 2)(sym, sym)
+            X11.XChangeKeyboardMapping(self.d, code, 2, syms, 1)
+            X11.XSync(self.d, 0)
+        self.mapped[sym] = code
+        return code, fresh
+
+    def tap(self, code, mods=()):
+        held = [X11.XKeysymToKeycode(self.d, SYM[m]) for m in mods]
+        for m in held:
+            self._event(m, True)
+        self._event(code, True)
+        self._event(code, False)
+        for m in reversed(held):
+            self._event(m, False)
+        X11.XSync(self.d, 0)
+
+    def key(self, name, mods=()):
+        self.tap(X11.XKeysymToKeycode(self.d, SYM[name]), mods)
+
+    def char(self, ch, mods=()):
+        cp = ord(ch)
+        sym = cp if 0x20 <= cp < 0x7f or 0xa0 <= cp <= 0xff else 0x01000000 + cp
+        if set(mods) - {"Shift"}:
+            # shortcuts (Ctrl+C ...) need the real key, not a symbol mapped on the side
+            code = X11.XKeysymToKeycode(self.d, ord(ch.lower()))
+            if code:
+                return self.tap(code, mods)
+        code, fresh = self._spare_for(sym)
+        if fresh:
+            # give applications a moment to read the new mapping
+            QtCore.QThread.msleep(40)
+        self.tap(code, [m for m in mods if m != "Shift"])
+
+    def group(self):
+        state = ctypes.create_string_buffer(64)
+        X11.XkbGetState(self.d, 0x0100, state)
+        return state.raw[0]
+
+    def lock_group(self, n):
+        X11.XkbLockGroup(self.d, 0x0100, n)
+        X11.XSync(self.d, 0)
+
+
+def layouts():
+    try:
+        out = subprocess.run(["setxkbmap", "-query"], capture_output=True, text=True, timeout=5).stdout
+        for line in out.splitlines():
+            if line.startswith("layout:"):
+                return [x.strip() for x in line.split(":", 1)[1].split(",")]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ["us"]
+
+
+# ---------------------------------------------------------------- layouts
+# a key: (text, width, kind, hint)  kind: c=character, or an action name
+def keys(seq, hints=""):
+    return [(c, 1.0, "c", hints[i] if i < len(hints) else "") for i, c in enumerate(seq)]
+
+
+BACK = ("⌫", 1.5, "BackSpace", "")
+ENTER = ("↵", 1.6, "Return", "")
+SHIFT = ("⇧", 1.4, "shift", "")
+
+AR = [list("ضصثقفغعهخحجد"), list("شسيبلاتنمكط"), ["ئ", "ء", "ؤ", "ر", "لا", "ى", "ة", "و", "ز", "ظ", "ذ"]]
+AR_SHIFT = [["\u064e", "\u064b", "\u064f", "\u064c", "لإ", "إ", "‘", "÷", "×", "؛", "<", ">"],
+            ["\u0650", "\u064d", "]", "[", "لأ", "أ", "ـ", "،", "/", ":", '"'],
+            ["~", "\u0652", "}", "{", "لآ", "آ", "’", ",", ".", "؟", "\u0651"]]
+EN = [list("qwertyuiop"), list("asdfghjkl'"), list("zxcvbnm,.?")]
+EN_SHIFT = [list("QWERTYUIOP"), list('ASDFGHJKL"'), list("ZXCVBNM;:!")]
+
+EMOJI = ["😀 😁 😂 🤣 😊 😍 😘 😎 🤔 😅 😉 🙂", "😢 😭 😡 😱 😴 🤗 🙄 😇 🥳 🥰 😋 😜",
+         "👍 👎 👏 🙏 💪 👌 ✌️ 🤝 👋 ❤️ 💔 🔥", "🎉 ✨ ⭐ 🌹 ☕ 🍕 🎂 ⚽ 🚗 📱 💻 ✅"]
+
+
+def bottom(page_label, lang_label):
+    return [(page_label, 1.3, "page", ""), ("Ctrl", 1.0, "ctrl", ""), ("😊", 1.0, "emoji", ""),
+            ("", 4.6, "space", ""), ("‹", 1.0, "Left", ""), ("›", 1.0, "Right", ""), (lang_label, 1.3, "lang", "")]
+
+
+def traditional(lang, shift, lang_label):
+    if lang == "ara":
+        num = ["\u0651", "!", "@", "#", "$", "%", "^", "&", "*", ")", "(", "_", "+"] if shift else list("ذ1234567890-=")
+        top, mid, low = (AR_SHIFT if shift else AR)
+        top, mid, low = top + ["|" if shift else "\\"], mid, low[:-1]
+    else:
+        num = list("~!@#$%^&*()_+") if shift else list("`1234567890-=")
+        top = list("QWERTYUIOP{}|") if shift else list("qwertyuiop[]\\")
+        mid = list('ASDFGHJKL:"') if shift else list("asdfghjkl;'")
+        low = list("ZXCVBNM<>?") if shift else list("zxcvbnm,./")
+    return [[("Esc", 1.1, "Escape", "")] + keys(num) + [("⌫", 1.7, "BackSpace", "")],
+            [("Tab", 1.5, "Tab", "")] + keys(top) + [("Del", 1.1, "Delete", "")],
+            [("Caps", 1.8, "caps", "")] + keys(mid) + [("↵", 2.2, "Return", "")],
+            [("⇧", 2.3, "shift", "")] + keys(low) + [("↑", 1.0, "Up", ""), ("⇧", 1.6, "shift", "")],
+            [("Ctrl", 1.3, "ctrl", ""), ("⊞", 1.1, "win", ""), ("Alt", 1.1, "alt", ""), ("", 6.0, "space", ""),
+             (lang_label, 1.3, "lang", ""), ("←", 1.0, "Left", ""), ("↓", 1.0, "Down", ""), ("→", 1.0, "Right", "")]]
+
+
+def page(layout, lang, which, shift):
+    lang_label = "ع" if lang == "ara" else "ENG"
+    if which == "emoji":
+        rows = [keys(line.split()) for line in EMOJI]
+        return rows + [[("abc", 1.5, "abc", ""), ("", 6.0, "space", ""), ("⌫", 1.5, "BackSpace", "")]]
+    if which == "symbols":
+        return [keys("1234567890") + [BACK],
+                keys("@#$%&-+()/") + [ENTER],
+                [("Tab", 1.3, "Tab", "")] + keys("*\"':;!?_=") + [("Del", 1.2, "Delete", "")],
+                keys("،؛؟[]{}<>\\|~") if lang == "ara" else keys(",.^`[]{}<>\\|~"),
+                bottom("abc", lang_label)]
+    if layout == "traditional":
+        return traditional(lang, shift, lang_label)
+    if lang == "ara":
+        top, mid, low = (AR_SHIFT if shift else AR)
+        return [keys(top) + [BACK], keys(mid) + [ENTER], [SHIFT] + keys(low) + [SHIFT], bottom("&123", lang_label)]
+    top, mid, low = (EN_SHIFT if shift else EN)
+    return [keys(top, "1234567890") + [BACK], keys(mid) + [ENTER], [SHIFT] + keys(low) + [SHIFT],
+            bottom("&123", lang_label)]
+
+
+def split_row(row):
+    """Cut a row in two halves of about the same width (the space bar is shared)."""
+    total, run = sum(k[1] for k in row), 0.0
+    for i, k in enumerate(row):
+        if k[2] == "space":
+            half = (k[0], k[1] / 2, k[2], k[3])
+            return row[:i] + [half], [half] + row[i + 1:]
+        if run + k[1] / 2 > total / 2:
+            return row[:i], row[i:]
+        run += k[1]
+    return row, []
+
+
+# ---------------------------------------------------------------- window
+THEMES = {
+    "dark": dict(panel="#202020", line="#3c3c3c", key="#3b3b3b", mod="#2e2e2e", text="#ffffff", press="#2a2a2a",
+                 edge="#141414", accent="#4cc2ff", on="#000000", hover="#353535", grip="#8a8a8a"),
+    "light": dict(panel="#eef0f3", line="#cfd2d6", key="#ffffff", mod="#e3e6ea", text="#1b1b1b", press="#d3d6da",
+                  edge="#bfc3c8", accent="#0067c0", on="#ffffff", hover="#dde0e4", grip="#8a8a8a"),
+}
+STYLE = string.Template("""
+QFrame#panel { background: $panel; border: 1px solid $line; border-radius: 10px; }
+QLabel { color: $text; background: transparent; font-size: 11pt; }
+QPushButton { background: $key; color: $text; border: none; border-bottom: 1px solid $edge;
+              border-radius: 5px; font-family: 'Inter', 'Noto Sans Arabic', 'Noto Color Emoji'; font-size: ${font}pt; }
+QPushButton[kind="mod"] { background: $mod; font-size: ${small}pt; }
+QPushButton[kind="accent"] { background: $accent; color: $on; font-size: ${small}pt; }
+QPushButton:pressed { background: $press; }
+QPushButton[kind="bar"] { background: transparent; border: none; font-size: 12pt; }
+QPushButton[kind="bar"]:hover { background: $hover; }
+QPushButton[kind="choice"] { font-size: 11pt; padding: 8px; border: 2px solid transparent; }
+QPushButton[kind="choice"]:checked { border: 2px solid $accent; }
+QFrame#grip { background: $grip; border-radius: 2px; }
+""")
+
+LAYOUTS = [("default", "العادي  Default"), ("small", "الصغير  Small"),
+           ("split", "المقسوم  Split"), ("traditional", "التقليدي  Traditional")]
+SETTINGS = [("layout", "شكل لوحة المفاتيح  ·  Keyboard layout", LAYOUTS),
+            ("theme", "المظهر  ·  Theme", [("dark", "غامق  Dark"), ("light", "فاتح  Light")]),
+            ("size", "حجم الأزرار  ·  Key size", [("s", "صغير  Small"), ("m", "متوسط  Medium"), ("l", "كبير  Large")]),
+            ("docked", "المكان  ·  Position", [("yes", "مثبتة تحت  Docked"), ("no", "عائمة  Floating")])]
+DEFAULTS = {"layout": "default", "theme": "dark", "size": "m", "docked": "yes"}
+SCALE = {"s": 0.85, "m": 1.0, "l": 1.18}
+
+
+class Key(QtWidgets.QPushButton):
+    def __init__(self, board, spec):
+        text, width, kind, hint = spec
+        super().__init__(text.replace("&", "&&"))
+        self.board, self.text_, self.kind, self.hint, self.weight = board, text, kind, hint, width
+        self.held = False
+        self.setFocusPolicy(QtCore.Qt.NoFocus)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Expanding)
+        if kind in ("BackSpace", "Left", "Right", "Delete", "space"):
+            self.setAutoRepeat(True)
+            self.setAutoRepeatDelay(450)
+            self.setAutoRepeatInterval(60)
+        if kind not in ("c", "space"):
+            on = kind == "Return" or (kind == "shift" and (board.shift or board.caps)) or (
+                kind == "caps" and board.caps) or kind in board.held_mods
+            self.setProperty("kind", "accent" if on else "mod")
+        self.timer = QtCore.QTimer(self, singleShot=True, interval=500, timeout=self.long_press)
+        if hint:
+            self.pressed.connect(lambda: (setattr(self, "held", False), self.timer.start()))
+        self.released.connect(self.timer.stop)
+        self.clicked.connect(self.act)
+
+    def long_press(self):
+        self.held = True
+        self.board.typist.char(self.hint)
+
+    def act(self):
+        if not self.held:
+            self.board.press(self.text_, self.kind)
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        if self.hint:
+            p = QtGui.QPainter(self)
+            p.setPen(QtGui.QColor("#9a9a9a"))
+            p.setFont(QtGui.QFont("Inter", 8))
+            p.drawText(self.rect().adjusted(0, 3, -6, 0), QtCore.Qt.AlignTop | QtCore.Qt.AlignRight, self.hint)
+
+
+class Keyboard(QtWidgets.QWidget):
+    def __init__(self):
+        # Outside the window manager: it never takes the focus, stays on top, and gets each click once.
+        # (A managed window that refuses focus receives every click twice under KWin on X11.)
+        super().__init__(None, QtCore.Qt.FramelessWindowHint | QtCore.Qt.X11BypassWindowManagerHint
+                         | QtCore.Qt.WindowStaysOnTopHint)
+        self.setAttribute(QtCore.Qt.WA_ShowWithoutActivating)
+        self.setAttribute(QtCore.Qt.WA_TranslucentBackground)
+        self.setWindowTitle("Touch keyboard")
+        self.typist = Typist()
+        self.names = layouts()
+        self.store = QtCore.QSettings("win11", "touchkeyboard")
+        self.opt = {k: str(self.store.value(k, v)) for k, v in DEFAULTS.items()}
+        self.shift = self.caps = False
+        self.held_mods = set()          # latched ctrl / alt / win
+        self.view = "letters"           # letters, symbols, emoji, settings
+        self.last_shift = QtCore.QElapsedTimer()
+        self.drag = None
+        self.outer = QtWidgets.QHBoxLayout(self)
+        self.outer.setContentsMargins(0, 0, 0, 0)
+        self.outer.setSpacing(0)
+        self.group = self.typist.group()
+        self.build()
+        self.place()
+        # follow the language chosen from the taskbar or with Alt+Shift
+        QtCore.QTimer(self, interval=400, timeout=self.follow).start()
+
+    # ---- window shape and position
+    def split(self):
+        return self.opt["layout"] == "split" and self.view in ("letters", "symbols")
+
+    def place(self):
+        area = QtWidgets.QApplication.primaryScreen().availableGeometry()
+        layout, k = self.opt["layout"], SCALE[self.opt["size"]]
+        w, h = {"default": (1100, 330), "small": (520, 240), "split": (area.width(), 310),
+                "traditional": (1180, 370)}[layout]
+        if self.view == "settings":
+            w, h = 760, 390
+        w = min(int(w * (k if layout != "split" else 1)), area.width() - 16)
+        h = min(int(h * k), int(area.height() * 0.55))
+        # never smaller than its contents, or it would grow down over the taskbar
+        self.outer.activate()
+        h = max(h, self.outer.totalMinimumSize().height())
+        x = area.x() + (area.width() - w) // 2
+        if layout == "small" and self.view != "settings":
+            x = area.right() - w - 12
+        y = area.bottom() - h - 8
+        if self.opt["docked"] == "no" and self.isVisible():
+            x, y = self.x(), min(self.y(), area.bottom() - h)
+        elif self.opt["docked"] == "no":
+            y -= 80
+        self.setGeometry(x, y, w, h)
+        self.shape()
+        QtCore.QTimer.singleShot(50, self.keep_above_taskbar)
+
+    def keep_above_taskbar(self):
+        # the final height is only known once the contents are laid out
+        bottom = QtWidgets.QApplication.primaryScreen().availableGeometry().bottom() - 8
+        if self.y() + self.height() > bottom:
+            self.move(self.x(), bottom - self.height())
+
+    def shape(self):
+        if not self.split():
+            self.clearMask()
+            return
+        # split: two halves, the middle of the screen stays usable
+        half = int(self.width() * 0.34)
+        region = QtGui.QRegion(0, 0, half, self.height())
+        self.setMask(region.united(QtGui.QRegion(self.width() - half, 0, half, self.height())))
+
+    def resizeEvent(self, e):
+        self.shape()
+
+    # ---- contents
+    def panel(self, left, right):
+        panel = QtWidgets.QFrame(objectName="panel")
+        box = QtWidgets.QVBoxLayout(panel)
+        box.setContentsMargins(10, 4, 10, 10)
+        box.setSpacing(6)
+        bar = QtWidgets.QHBoxLayout()
+        if left:
+            bar.addWidget(self.bar_button("⚙", lambda: self.show_view("settings")))
+            bar.addWidget(self.bar_button("😊", lambda: self.show_view("emoji")))
+        bar.addStretch()
+        grip = QtWidgets.QFrame(objectName="grip")
+        grip.setFixedSize(44, 4)
+        bar.addWidget(grip, 0, QtCore.Qt.AlignVCenter)
+        bar.addStretch()
+        if right:
+            if left:
+                spacer = QtWidgets.QWidget()
+                spacer.setFixedWidth(46)
+                bar.addWidget(spacer)
+            bar.addWidget(self.bar_button("✕", QtWidgets.QApplication.quit))
+        box.addLayout(bar)
+        return panel, box
+
+    def key_rows(self, box, rows):
+        holder = QtWidgets.QWidget()
+        holder.setLayoutDirection(QtCore.Qt.LeftToRight)
+        grid = QtWidgets.QVBoxLayout(holder)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(4 if self.opt["layout"] == "small" else 6)
+        for spec_row in rows:
+            row = QtWidgets.QWidget()
+            h = QtWidgets.QHBoxLayout(row)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(4 if self.opt["layout"] == "small" else 6)
+            for spec in spec_row:
+                h.addWidget(Key(self, spec), int(spec[1] * 100))
+            grid.addWidget(row, 1)
+        box.addWidget(holder, 1)
+
+    def settings_panel(self):
+        panel, box = self.panel(False, True)
+        for name, title, choices in SETTINGS:
+            box.addWidget(QtWidgets.QLabel(title))
+            row = QtWidgets.QHBoxLayout()
+            for value, label in choices:
+                b = QtWidgets.QPushButton(label)
+                b.setProperty("kind", "choice")
+                b.setCheckable(True)
+                b.setChecked(self.opt[name] == value)
+                b.setFocusPolicy(QtCore.Qt.NoFocus)
+                b.clicked.connect(lambda _=False, n=name, v=value: self.choose(n, v))
+                row.addWidget(b)
+            box.addLayout(row)
+        back = QtWidgets.QPushButton("رجوع للأزرار  ·  Back")
+        back.setProperty("kind", "accent")
+        back.setFocusPolicy(QtCore.Qt.NoFocus)
+        back.setMinimumHeight(38)
+        back.clicked.connect(lambda: self.show_view("letters"))
+        box.addWidget(back)
+        return panel
+
+    def build(self):
+        while self.outer.count():
+            item = self.outer.takeAt(0)
+            if item.widget():
+                item.widget().hide()
+                item.widget().deleteLater()
+        k = SCALE[self.opt["size"]] * (0.75 if self.opt["layout"] == "small" else 1.0)
+        self.setStyleSheet(STYLE.substitute(THEMES[self.opt["theme"]], font=round(15 * k), small=round(12 * k)))
+        if self.view == "settings":
+            self.outer.addWidget(self.settings_panel())
+            return
+        which = self.view if self.view != "letters" else "letters"
+        rows = page(self.opt["layout"], self.lang(), which, self.shift or self.caps)
+        if self.split():
+            halves = [split_row(r) for r in rows]
+            for side in (0, 1):
+                panel, box = self.panel(side == 0, side == 1)
+                self.key_rows(box, [h[side] for h in halves])
+                if side:
+                    self.outer.addStretch(32)
+                self.outer.addWidget(panel, 34)
+        else:
+            panel, box = self.panel(True, True)
+            self.key_rows(box, rows)
+            self.outer.addWidget(panel)
+
+    def bar_button(self, label, slot):
+        b = QtWidgets.QPushButton(label)
+        b.setProperty("kind", "bar")
+        b.setFocusPolicy(QtCore.Qt.NoFocus)
+        b.setFixedSize(42, 30)
+        b.clicked.connect(lambda _=False: QtCore.QTimer.singleShot(0, slot))
+        return b
+
+    # ---- actions
+    def show_view(self, view):
+        self.view = view
+        self.build()
+        self.place()
+
+    def choose(self, name, value):
+        self.opt[name] = value
+        self.store.setValue(name, value)
+        QtCore.QTimer.singleShot(0, lambda: (self.build(), self.place()))
+
+    def lang(self):
+        return self.names[self.group] if self.group < len(self.names) else self.names[0]
+
+    def follow(self):
+        self.raise_()
+        g = self.typist.group()
+        if g != self.group:
+            self.group = g
+            if self.view != "settings":
+                self.build()
+
+    def mods(self):
+        return [m for k, m in (("ctrl", "Control"), ("alt", "Alt"), ("win", "Super")) if k in self.held_mods]
+
+    def press(self, text, kind):
+        mods, rebuild = self.mods(), False
+        if kind == "c":
+            if self.shift and mods:
+                mods.append("Shift")
+            for ch in text:
+                self.typist.char(ch, mods)
+            rebuild = bool(self.held_mods) or (self.shift and not self.caps)
+            self.shift = False
+            self.held_mods.clear()
+        elif kind == "space" or kind in SYM:
+            if self.shift and kind in ("Left", "Right", "Up", "Down", "Tab", "Return"):
+                mods.append("Shift")
+            self.typist.key(kind, mods)
+            rebuild = bool(self.held_mods)
+            self.held_mods.clear()
+        elif kind == "shift":
+            double = self.last_shift.isValid() and self.last_shift.elapsed() < 450
+            self.last_shift.start()
+            if self.caps:
+                self.caps = self.shift = False
+            elif double and self.shift:
+                self.caps = True
+            else:
+                self.shift = not self.shift
+            rebuild = True
+        elif kind == "caps":
+            self.caps, rebuild = not self.caps, True
+            self.shift = False
+        elif kind == "win" and "win" in self.held_mods:
+            # tapped twice: the Windows key alone (opens Start)
+            self.held_mods.discard("win")
+            self.typist.key("Super", [m for m in mods if m != "Super"])
+            rebuild = True
+        elif kind in ("ctrl", "alt", "win"):
+            self.held_mods ^= {kind}
+            rebuild = True
+        elif kind in ("page", "abc", "emoji"):
+            target = "emoji" if kind == "emoji" else ("symbols" if kind == "page" and self.view != "symbols" else "letters")
+            QtCore.QTimer.singleShot(0, lambda: self.show_view(target))
+        elif kind == "lang" and len(self.names) > 1:
+            self.typist.lock_group((self.group + 1) % len(self.names))
+            self.follow()
+        if rebuild:
+            QtCore.QTimer.singleShot(0, self.build)
+
+    # ---- dragging (from the top bar)
+    def mousePressEvent(self, e):
+        if e.button() == QtCore.Qt.LeftButton and e.y() < 40 and not self.split():
+            self.drag = e.globalPos() - self.pos()
+
+    def mouseMoveEvent(self, e):
+        if self.drag is not None:
+            self.move(e.globalPos() - self.drag)
+            if self.opt["docked"] == "yes":
+                self.opt["docked"] = "no"
+                self.store.setValue("docked", "no")
+
+    def mouseReleaseEvent(self, e):
+        self.drag = None
+
+
+def main():
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    lock = open(os.path.join(runtime, "win11-touchkeyboard.lock"), "a+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        # already open: the tray button works as a switch
+        lock.seek(0)
+        try:
+            os.kill(int(lock.read().strip()), signal.SIGTERM)
+        except (ValueError, OSError):
+            pass
+        return 0
+    lock.truncate(0)
+    lock.write(str(os.getpid()))
+    lock.flush()
+    app = QtWidgets.QApplication(sys.argv)
+    app.setApplicationName("win11-touchkeyboard")
+    signal.signal(signal.SIGTERM, lambda *_: app.quit())
+    board = Keyboard()
+    board.show()
+    tick = QtCore.QTimer(interval=200, timeout=lambda: None)   # lets Python see signals
+    tick.start()
+    return app.exec_()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

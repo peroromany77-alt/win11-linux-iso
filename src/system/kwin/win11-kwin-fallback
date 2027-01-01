@@ -1,0 +1,13 @@
+#!/bin/sh
+# Runs each time the window manager stops. On very slow or broken graphics KWin's own watchdog
+# decides OpenGL has frozen and aborts it, systemd starts it again, and it loops on a black
+# screen. After the second such abort, run it without effects until the next sign-in.
+[ "$EXIT_STATUS" = ABRT ] || exit 0
+last=$(kreadconfig6 --file kwinrc --group Compositing --key LastFailureTimestamp)
+[ -n "$last" ] && [ $(($(date +%s) - last)) -lt 300 ] || exit 0
+count="${XDG_RUNTIME_DIR:?}/win11-kwin-freezes"
+n=$(($(cat "$count" 2>/dev/null || echo 0) + 1))
+echo "$n" > "$count"
+[ "$n" -ge 2 ] || exit 0
+echo "win11: graphics froze $n times, starting the window manager without effects" >&2
+systemctl --user set-environment KWIN_COMPOSE=N

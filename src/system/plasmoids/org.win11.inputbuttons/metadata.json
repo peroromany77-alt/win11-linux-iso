@@ -1,0 +1,6 @@
+{
+  "KPackageStructure": "Plasma/Applet",
+  "X-Plasma-API-Minimum-Version": "6.0",
+  "KPlugin": { "Id": "org.win11.inputbuttons", "Name": "Emoji, keyboard and language", "Name[ar]": "الإيموجي والكيبورد واللغة",
+               "Icon": "input-keyboard", "Category": "Utilities", "Version": "1.0", "License": "GPL-3.0-or-later" }
+}

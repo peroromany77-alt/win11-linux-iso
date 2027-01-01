@@ -1,0 +1,9 @@
+#!/bin/sh
+# Run by the installer in the new system. When the system language is English, show
+# dates and numbers in English too (not Arabic digits next to an English interface).
+# Paper size and units keep the chosen country. Changeable later in Settings.
+for f in /etc/locale.conf /etc/default/locale; do
+    [ -f "$f" ] || continue
+    grep -q '^LANG="\{0,1\}en_' "$f" || continue
+    sed -i --follow-symlinks -E '/^LC_(TIME|NUMERIC|MONETARY|NAME|ADDRESS|TELEPHONE|IDENTIFICATION)="?ar_/d' "$f"
+done

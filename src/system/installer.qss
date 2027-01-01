@@ -1,0 +1,39 @@
+/* Windows 11 Setup look: white page, blue accent, buttons at the bottom right */
+QWidget { color: #1b1b1b; font-family: "Inter"; }
+#mainApp > QWidget { background-color: #ffffff; }
+#mainApp, QDialog, QStackedWidget, QScrollArea, QAbstractScrollArea > QWidget > QWidget { background-color: #ffffff; }
+QLabel, QCheckBox, QRadioButton, QGroupBox { background: transparent; color: #1b1b1b; }
+QLineEdit, QComboBox, QSpinBox, QPlainTextEdit, QTextEdit {
+  background: #ffffff; color: #1b1b1b; border: 1px solid #c8c8c8; border-bottom: 2px solid #8a8a8a;
+  border-radius: 4px; padding: 5px 8px; selection-background-color: #0067c0; selection-color: #ffffff; }
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-bottom: 2px solid #0067c0; }
+QListView, QTreeView, QTableView {
+  background: #fbfbfb; color: #1b1b1b; border: 1px solid #d6d6d6; border-radius: 6px;
+  selection-background-color: #0067c0; selection-color: #ffffff; }
+QComboBox QAbstractItemView { background: #ffffff; color: #1b1b1b; selection-background-color: #0067c0; selection-color: #ffffff; }
+QPushButton { background: #fbfbfb; color: #1b1b1b; border: 1px solid #d1d1d1; border-radius: 4px; padding: 6px 22px; min-width: 76px; }
+QPushButton:hover { background: #f0f0f0; }
+QPushButton:pressed, QPushButton:checked { background: #e4eef8; border-color: #0067c0; }
+QPushButton:disabled { color: #a0a0a0; background: #f5f5f5; }
+#view-button-next, #view-button-done { background: #0067c0; color: #ffffff; border: 1px solid #0067c0; }
+#view-button-next:hover, #view-button-done:hover { background: #1975c5; }
+#view-button-next:disabled, #view-button-done:disabled { background: #bfbfbf; border-color: #bfbfbf; color: #ffffff; }
+QProgressBar { background: #e5e5e5; border: none; border-radius: 3px; min-height: 18px; text-align: center; color: #1b1b1b; }
+QProgressBar::chunk { background: #0067c0; border-radius: 3px; }
+QScrollBar:vertical { background: transparent; width: 10px; }
+QScrollBar::handle:vertical { background: #c2c2c2; border-radius: 4px; min-height: 28px; }
+QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
+QToolTip { background: #ffffff; color: #1b1b1b; border: 1px solid #d1d1d1; }
+/* partition legend */
+QAbstractItemView { background-color: #ffffff; color: #1b1b1b; }
+/* selected rows and check boxes must stay visible on the white page */
+QAbstractItemView::item:selected { background-color: #0067c0; color: #ffffff; }
+QCheckBox::indicator, QGroupBox::indicator, QRadioButton::indicator {
+  width: 15px; height: 15px; background: #ffffff; border: 1px solid #6e6e6e; border-radius: 4px; }
+QRadioButton::indicator { border-radius: 8px; }
+QCheckBox::indicator:checked, QGroupBox::indicator:checked {
+  background: #0067c0; border: 1px solid #0067c0; image: url(/usr/share/calamares/branding/kubuntu/check.svg); }
+QRadioButton::indicator:checked { background: #ffffff; border: 5px solid #0067c0; width: 7px; height: 7px; }
+/* the percentage stays readable over the filled part of the bar */
+QProgressBar { color: #101010; text-align: center; }
+QProgressBar::chunk { background-color: #7fc0ff; border-radius: 4px; }

@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Collect what is needed to fix a problem on this PC (graphics, Windows programs, updates)
+into one text file on the desktop. Nothing is sent anywhere: the user sends the file."""
+import glob
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+
+
+def run(cmd, lines=200, timeout=40):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
+    except FileNotFoundError:
+        return "(%s is not installed)" % cmd[0]
+    except (OSError, subprocess.SubprocessError) as e:
+        return "(failed: %s)" % e
+    out = (p.stdout + p.stderr).strip().splitlines()
+    return "\n".join(out[-lines:]) or "(nothing)"
+
+
+def tail(path, lines=60):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 60_000))
+            return "\n".join(f.read().decode("utf-8", "replace").splitlines()[-lines:])
+    except OSError as e:
+        return "(cannot read: %s)" % e.strerror
+
+
+def scrub(text):
+    """Take out names and addresses that identify the person or the PC."""
+    text = text.replace(HOME, "~")
+    for word, mark in ((os.environ.get("USER", ""), "USER"), (socket.gethostname(), "PC")):
+        if len(word) > 2 and word not in ("root", "linux", "user", "win11"):
+            text = re.sub(r"\b%s\b" % re.escape(word), mark, text)
+    text = re.sub(r"\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b", "MAC", text)
+    text = re.sub(r"(?<![\w.+:~-])(?:\d{1,3}\.){3}\d{1,3}(?![\w.+~-])", "IP", text)
+    text = re.sub(r"\bsk-ant-[\w-]+", "KEY", text)
+    return text
+
+
+def graphics():
+    listing = run(["lspci", "-nnk"], lines=400)
+    found, keep = [], False
+    for line in listing.splitlines():
+        if not line.startswith(("\t", " ")):
+            keep = bool(re.search(r"VGA|3D controller|Display controller", line))
+        if keep:
+            found.append(line)
+    if found:
+        return "\n".join(found)
+    if listing.startswith("("):
+        return listing  # the command itself could not run
+    return "(no graphics card is listed)"
+
+
+def main():
+    gpu = graphics()
+    sections = [
+        ("Version", tail("/var/lib/win11/version") + "\n" + run(["uname", "-r"])),
+        ("Processor", run(["sh", "-c", "grep -m1 'model name' /proc/cpuinfo; nproc"])),
+        ("Memory", run(["free", "-h"])),
+        ("Disk", run(["df", "-h", "/", HOME])),
+        ("Graphics card and driver", gpu),
+        ("Vulkan (needed by games)", run(["vulkaninfo", "--summary"], lines=60)),
+        ("Wine", run(["wine", "--version"])),
+        ("Direct3D for games (DXVK)", run(["/usr/libexec/win11-dxvk", "status"])),
+        ("Services that failed", run(["systemctl", "--failed", "--no-pager", "--plain"])),
+        ("Errors since start-up", run(["journalctl", "-b", "-p", "3", "--no-pager"], lines=150)),
+        ("Errors in the start-up before", run(["journalctl", "-b", "-1", "-p", "3", "--no-pager"], lines=60)),
+        ("Updates", run(["raye-update", "status"], lines=60) + "\n" + tail("/var/log/win11-update.log", 40)),
+        ("Installed lately", tail("/var/log/apt/history.log", 40)),
+    ]
+    logs = sorted(glob.glob(os.path.join(HOME, ".cache/win11/programs/*.log")), key=os.path.getmtime)[-4:]
+    for path in logs:
+        sections.append(("Windows program: " + os.path.basename(path), tail(path, 80)))
+
+    report = "".join("\n===== %s =====\n%s\n" % (title, body) for title, body in sections)
+    report = "Win11 Linux report, %s\n" % time.strftime("%Y-%m-%d %H:%M") + scrub(report)
+
+    folder = run(["xdg-user-dir", "DESKTOP"])
+    if not os.path.isdir(folder):
+        folder = HOME
+    path = os.path.join(folder, "win11-report-%s.txt" % time.strftime("%Y%m%d-%H%M"))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(report)
+    os.chmod(path, 0o600)
+
+    note = "The report is on your desktop:\n%s\n\nSend this file when you ask for help. Open it first if you " \
+           "want to see what is in it." % os.path.basename(path)
+    if re.search(r"Kernel driver in use: nouveau", gpu):
+        note += "\n\nYour NVIDIA card is using the basic driver. Games will be slow: open Windows Update " \
+                "and press 'Check drivers'."
+    print(path)
+    print(note)
+    if "--quiet" not in sys.argv and os.environ.get("DISPLAY") and shutil.which("kdialog"):
+        subprocess.run(["kdialog", "--title", "Win11 Linux report", "--msgbox", note], check=False)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

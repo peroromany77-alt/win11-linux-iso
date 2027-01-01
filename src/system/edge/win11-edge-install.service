@@ -1,0 +1,10 @@
+[Unit]
+Description=Install Microsoft Edge once the internet is available
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=!/var/lib/win11/edge-installed
+ConditionKernelCommandLine=!boot=casper
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/win11-edge-install

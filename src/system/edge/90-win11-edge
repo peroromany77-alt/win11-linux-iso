@@ -1,0 +1,5 @@
+#!/bin/sh
+# a network just came up: install Edge now if it is still missing
+case "$2" in up|connectivity-change) ;; *) exit 0 ;; esac
+[ -e /var/lib/win11/edge-installed ] || systemctl start --no-block win11-edge-install.service
+exit 0

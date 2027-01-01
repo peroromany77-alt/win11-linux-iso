@@ -1,0 +1,18 @@
+#!/bin/sh
+# The name other parts of the system use: opens Raye Settings on the asked page.
+[ "$1" = "--page" ] && shift
+page=$(printf '%s' "${1#--}" | tr 'A-Z' 'a-z')
+case "$page" in
+  "") exec raye-settings ;;
+  sys*) exec raye-settings system ;;
+  blue*|dev*) exec raye-settings devices ;;
+  net*) exec raye-settings network ;;
+  pers*) exec raye-settings personalization ;;
+  app*) exec raye-settings apps ;;
+  acco*) exec raye-settings accounts ;;
+  time*) exec raye-settings time ;;
+  acce*) exec raye-settings accessibility ;;
+  priv*) exec raye-settings privacy ;;
+  upd*|windows*) exec raye-settings update ;;
+  *) exec raye-settings "$1" ;;
+esac

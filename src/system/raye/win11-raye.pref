@@ -1,0 +1,19 @@
+# Only these may come from the Raye repository. The rest of its system
+# is never installed, so an update cannot replace ours.
+Package: *
+Pin: release o=Raye
+Pin-Priority: -1
+
+Package: raye-archive-keyring raye-update raye-store raye-style raye-taskmanager raye-clock raye-calendar raye-settings raye-files libraye-archive0 raye-archive raye-controlpanel raye-regedit raye-graphics raye-scan raye-shell raye-cursor-theme raye-sound-theme raye-app-identity xdg-desktop-portal-raye raye-wine raye-wine-i386 raye-wine-mono raye-wine-gecko raye-wine-gecko-i386 raye-wine-extras raye-theme raye-icon-theme raye-first-run qml6-module-org-raye-setup plymouth-theme-raye raye-proton raye-scx raye-kernel raye-community raye-account qml6-module-org-raye-account 
+Pin: release o=Raye
+Pin-Priority: 500
+
+# Raye's build of Plasma, which its theme needs
+Package: src:plasma-desktop src:plasma-workspace
+Pin: release o=Raye
+Pin-Priority: 500
+
+# Raye's kernel. Installed only when you turn it on (Settings, or Raye Update).
+Package: linux-raye linux-image-raye linux-headers-raye linux-image-*-raye linux-headers-*-raye linux-modules-*-raye
+Pin: release o=Raye
+Pin-Priority: 500

@@ -1,0 +1,8 @@
+#!/usr/bin/python3 -I
+# Put tty1 back in text mode (the boot splash leaves it in graphics mode when told to
+# stay on screen). Without this the kernel refuses to switch to the sign-in screen's VT.
+import fcntl, os
+
+KDSETMODE, KD_TEXT = 0x4B3A, 0
+fd = os.open("/dev/tty1", os.O_RDWR | os.O_NOCTTY)
+fcntl.ioctl(fd, KDSETMODE, KD_TEXT)
