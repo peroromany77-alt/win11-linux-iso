@@ -134,3 +134,33 @@ Description: Win11 Linux system updates
  The Windows 11 style desktop, its tools and settings. A new version of this
  package is how changes reach computers that are already installed.
 
+Package: win11-system
+Architecture: amd64
+Version: 2027.01.02.2
+Priority: optional
+Section: metapackages
+Maintainer: Win11 Linux <updates@win11-linux.invalid>
+Depends: raye-archive-keyring, raye-shell, raye-settings, raye-theme, raye-icon-theme, raye-first-run,
+ plasma-desktop (>= 4:6.6.7-0ubuntu0.1+raye8), plasma-desktop-data, plasma-workspace (>= 4:6.6.7-0ubuntu0.1+raye9),
+ dxvk, dxvk-wine64, libvkd3d1, gamescope, steam-devices, vulkan-tools, cabextract, lutris, libxtst6,
+ x11-xkb-utils, mesa-vulkan-drivers, libvulkan1, librsvg2-common, win11-gl32,
+ raye-community, raye-account, raye-kernel, kwalletmanager, python3-pyqt5, pciutils, curl, gpg,
+ libbatterycontrol6 (>= 4:6.6.7-0ubuntu0.1+raye9),
+ libkfontinst6 (>= 4:6.6.7-0ubuntu0.1+raye9),
+ libkfontinstui6 (>= 4:6.6.7-0ubuntu0.1+raye9),
+ libklookandfeel6 (>= 4:6.6.7-0ubuntu0.1+raye9),
+ libkmpris6 (>= 4:6.6.7-0ubuntu0.1+raye9),
+ libkworkspace6-6 (>= 4:6.6.7-0ubuntu0.1+raye9),
+ libtaskmanager6 (>= 4:6.6.7-0ubuntu0.1+raye9),
+ libnotificationmanager1 (>= 4:6.6.7-0ubuntu0.1+raye9)
+Conflicts: falkon, onboard
+Filename: ./win11-system_2027.01.02.2_amd64.deb
+Size: 37720
+MD5sum: 9a4936b9fb6783ad00027302388fb129
+SHA1: 7e7cdb02ef7569b783470d69ead25a7815b8044f
+SHA256: c227a61751e7858431bfa39366d3fdbfbc451f31d764e2555c85168a7cc6d16e
+SHA512: d6baf87168823cad265ac6524fcb970189e878a9cebf7ee7b7ab1018eea47ebbccdbda569532ac5adef3f77fbe0b0831e44da0dbfe6bcc854202101dfcd5e056
+Description: Win11 Linux system updates
+ The Windows 11 style desktop, its tools and settings. A new version of this
+ package is how changes reach computers that are already installed.
+

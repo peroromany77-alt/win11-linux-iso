@@ -214,6 +214,9 @@ def main(argv):
         print("Windows programs are not run as administrator. Use a normal window.", file=sys.stderr)
         return 1
     use_raye_wine()
+    if argv == ["--uninstaller"]:
+        # the same Wine that runs the programs, so they are not converted back and forth
+        os.execvp("wine", ["wine", "uninstaller"])
     if not argv:
         print("usage: win11-run-exe program.exe [arguments]", file=sys.stderr)
         return 2
