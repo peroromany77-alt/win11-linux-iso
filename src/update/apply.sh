@@ -80,6 +80,7 @@ windows_programs() {
     install -m 755 $S/system/games/win11-gaming /usr/bin/win11-gaming
     install -m 644 $S/system/games/win11-gaming.desktop /usr/share/applications/win11-gaming.desktop
     install -m 755 $S/apps/win11-run-exe /usr/libexec/win11-run-exe
+    install -m 644 $S/apps/win11-windows-programs.desktop /usr/share/applications/win11-windows-programs.desktop
 }
 
 keyboard() {

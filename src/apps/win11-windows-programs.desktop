@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Add or remove Windows programs
+Name[ar]=إضافة أو إزالة برامج ويندوز
+Comment=Uninstall programs that came from a .exe or .msi setup
+Comment[ar]=امسح البرامج اللي اتثبتت من ملفات exe أو msi
+Exec=/usr/bin/wine uninstaller
+Icon=system-software-install
+Terminal=false
+Categories=System;Settings;
+Keywords=uninstall;remove;programs;apps;windows;مسح;إزالة;برامج;

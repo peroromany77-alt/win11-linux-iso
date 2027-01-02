@@ -21,7 +21,8 @@ S=$P/usr/share/win11-system
 mkdir -p "$P/DEBIAN" "$S/apps" "$P/usr/share/keyrings" "$P/etc/apt/sources.list.d" "$P/etc/apt/preferences.d"
 tar -C "$SRC" --exclude=__pycache__ -cf - system | tar -C "$S" -xf -
 for f in win11-run-exe win11-touchkeyboard win11-touchkeyboard.desktop win11-report win11-report.desktop \
-         win11-user-migrate win11-user-migrate.desktop; do cp "$SRC/apps/$f" "$S/apps/$f"; done
+         win11-user-migrate win11-user-migrate.desktop \
+         win11-windows-programs.desktop; do cp "$SRC/apps/$f" "$S/apps/$f"; done
 cp "$U/apply.sh" "$U/VERSION" "$S/"
 cp "$W/key.gpg" "$P/usr/share/keyrings/win11-updates.gpg"
 cp "$U/win11-updates.sources" "$P/etc/apt/sources.list.d/win11-updates.sources"

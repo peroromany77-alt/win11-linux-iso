@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run a Windows program (.exe, .msi, .bat, .lnk) with Wine, and say why if it does not work."""
+import json
 import os
 import re
 import shutil
@@ -126,6 +127,79 @@ def use_raye_wine():
         os.environ["WINE"] = "/opt/raye-wine/bin/wine"
 
 
+def dotnet_needed(path, prefix):
+    """Major version of the .NET Desktop Runtime this program needs and does not have, or None."""
+    config = os.path.splitext(path)[0] + ".runtimeconfig.json"
+    try:
+        # a single-file program carries the same text inside the .exe
+        with open(config if os.path.isfile(config) else path, "rb") as f:
+            data = f.read(200_000_000)
+        at = data.find(b'"runtimeOptions"')
+        if at < 0:
+            return None
+        text = data[data.rfind(b"{", 0, at):at + 20000].decode("utf-8", "replace")
+        options = json.JSONDecoder().raw_decode(text)[0]["runtimeOptions"]
+        # "includedFrameworks" (a program that brings its own .NET) is not a requirement
+        wanted = options.get("frameworks") or [options.get("framework") or {}]
+        major = next((int(w["version"].split(".")[0]) for w in wanted
+                      if w.get("name") == "Microsoft.WindowsDesktop.App"), None)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if major not in (6, 7, 8, 9):
+        return None
+    folder = "Program Files (x86)" if pe_info(path)[0] == "x86" and os.path.isdir(
+        os.path.join(prefix, "drive_c", "Program Files (x86)")) else "Program Files"
+    shared = os.path.join(prefix, "drive_c", folder, "dotnet", "shared", "Microsoft.WindowsDesktop.App")
+    try:
+        if any(v.split(".")[0] == str(major) for v in os.listdir(shared)):
+            return None
+    except OSError:
+        pass
+    return major
+
+
+def shader_failure(log, prefix):
+    """True when Wine's own shader compiler failed and Microsoft's is not installed yet."""
+    if "D3DCompile2 Failed to compile shader" not in log:
+        return False
+    try:
+        with open(os.path.join(prefix, "winetricks.log"), encoding="utf-8", errors="replace") as f:
+            return "d3dcompiler_47" not in f.read().split()
+    except OSError:
+        return True
+
+
+def install_component(comp, label):
+    kdialog("--title", "Windows program", "--passivepopup",
+            "Installing %s. This can take several minutes." % label, "30")
+    if subprocess.run(["winetricks", "-q", comp], check=False).returncode == 0:
+        return True
+    kdialog("--title", "Windows program", "--error",
+            "%s could not be installed. Check the internet connection." % label)
+    return False
+
+
+def hide_duplicate_shortcuts():
+    """A setup leaves both Name.lnk and Name.desktop on the desktop. Show only the one with the icon."""
+    try:
+        desktop = subprocess.run(["xdg-user-dir", "DESKTOP"], capture_output=True, text=True,
+                                 check=False).stdout.strip() or os.path.expanduser("~/Desktop")
+        names = os.listdir(desktop)
+        hidden_file = os.path.join(desktop, ".hidden")
+        try:
+            with open(hidden_file, encoding="utf-8") as f:
+                hidden = f.read().splitlines()
+        except FileNotFoundError:
+            hidden = []
+        new = [n for n in names if n.lower().endswith(".lnk") and n[:-4] + ".desktop" in names
+               and n not in hidden]
+        if new:
+            with open(hidden_file, "w", encoding="utf-8") as f:
+                f.write("\n".join(hidden + new) + "\n")
+    except (OSError, UnicodeError):
+        pass
+
+
 def command(path):
     low = path.lower()
     if low.endswith(".msi"):
@@ -179,6 +253,12 @@ def main(argv):
     if os.access("/usr/libexec/win11-dxvk", os.X_OK):
         subprocess.run(["/usr/libexec/win11-dxvk", "auto"], env=env, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, check=False)
+    major = dotnet_needed(path, prefix) if low.endswith(".exe") else None
+    if major:
+        label = ".NET Desktop Runtime %d" % major
+        if kdialog("--title", "Windows program", "--yesno",
+                   "%s needs %s.\n\nDownload and install it now? (needs internet)" % (name, label)) == 0:
+            install_component("dotnetdesktop%d" % major, label)
     for attempt in (1, 2):
         start = time.monotonic()
         with open(log_path, "wb") as out:
@@ -187,6 +267,17 @@ def main(argv):
         took = time.monotonic() - start
         with open(log_path, "rb") as f:
             log = f.read(400_000).decode("utf-8", "replace")
+        hide_duplicate_shortcuts()
+        declined = log_path + ".no-d3dcompiler"
+        if shader_failure(log, prefix) and not os.path.exists(declined):
+            if kdialog("--title", "Windows program", "--yesno",
+                       "%s could not build some of its graphics with the compiler included here.\n\n"
+                       "Download Microsoft's graphics compiler (d3dcompiler_47) and start it again? "
+                       "(needs internet)" % name) == 0:
+                if install_component("d3dcompiler_47", "d3dcompiler_47") and attempt == 1:
+                    continue
+            else:
+                open(declined, "w").close()
         # a long session that ends with a non-zero code is the program's own business
         if code == 0 or (took > 20 and not missing_files(log)):
             return 0
